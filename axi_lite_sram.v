@@ -1,6 +1,10 @@
 `timescale 1ns / 1ps
 
-module axi_lite_sram (
+// Phase 7: size is a parameter (default 16 KB) and the array is
+// marked for block RAM. Read data is registered (BRAM-friendly).
+module axi_lite_sram #(
+    parameter AW = 12                   // word-address bits: 2^12 words = 16 KB
+)(
     input clk,
     input rst,
 
@@ -32,8 +36,7 @@ module axi_lite_sram (
     input             s_rready
 );
 
-    // 1 KB RAM (256 x 32-bit words)
-    reg [31:0] ram [0:255];
+    (* ram_style = "block" *) reg [31:0] ram [0:(1<<AW)-1];
     
     // Internal registers
     reg [31:0] awaddr_reg;
@@ -68,10 +71,10 @@ module axi_lite_sram (
                 
                 // Perform actual memory write (word aligned)
                 // Perform actual memory write with byte-enables from wstrb
-                if (s_wstrb[0]) ram[awaddr_reg[9:2]][7:0]   <= s_wdata[7:0];
-                if (s_wstrb[1]) ram[awaddr_reg[9:2]][15:8]  <= s_wdata[15:8];
-                if (s_wstrb[2]) ram[awaddr_reg[9:2]][23:16] <= s_wdata[23:16];
-                if (s_wstrb[3]) ram[awaddr_reg[9:2]][31:24] <= s_wdata[31:24];
+                if (s_wstrb[0]) ram[awaddr_reg[AW+1:2]][7:0]   <= s_wdata[7:0];
+                if (s_wstrb[1]) ram[awaddr_reg[AW+1:2]][15:8]  <= s_wdata[15:8];
+                if (s_wstrb[2]) ram[awaddr_reg[AW+1:2]][23:16] <= s_wdata[23:16];
+                if (s_wstrb[3]) ram[awaddr_reg[AW+1:2]][31:24] <= s_wdata[31:24];
             end else if (s_bvalid && s_bready) begin
                 s_bvalid <= 1'b0;
                 aw_en <= 1'b1;
@@ -93,7 +96,7 @@ module axi_lite_sram (
             if (~s_arready && s_arvalid && ~s_rvalid) begin
                 s_arready <= 1'b1;
                 // Read from RAM
-                s_rdata <= ram[s_araddr[9:2]];
+                s_rdata <= ram[s_araddr[AW+1:2]];
             end else begin
                 s_arready <= 1'b0;
             end

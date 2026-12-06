@@ -10,6 +10,7 @@
 //
 // Register map (byte offsets from the IP base address):
 //   0x0000 CTRL     RW  bit0 HOLD: 1 = RISC-V held in reset (reset value 1)
+//                       bit1 EXT_IRQ: drives PLIC source 6 (Phase 7)
 //   0x0004 STATUS   RO  bit0 RUNNING, bit1 DONE (program wrote TOHOST)
 //   0x0008 DBG_PC   RO  current fetch PC
 //   0x000C CYCLES   RO  cycles since HOLD released (freezes at DONE)
@@ -20,6 +21,10 @@
 //
 // Rules: write IMEM only while HOLD = 1. Single clock domain
 // (aclk drives both the PS port and the CPU).
+//
+// Phase 7 pins: UART RX, 4 x PWM, SPI master, I2C master. The I2C
+// pins use the Xilinx *_i / *_o / *_t convention (t = 1: tri-state),
+// so Vivado can connect them to an IIC interface or IOBUFs.
 // =============================================================
 
 module riscv_soc_axi #(
@@ -55,8 +60,20 @@ module riscv_soc_axi #(
 
     // ---------------- SoC pins ----------------
     output wire                           uart_tx,
+    input  wire                           uart_rx,
     output wire [7:0]                     gpio_out,
     input  wire [7:0]                     gpio_in,
+    output wire [3:0]                     pwm_out,
+    output wire                           spi_sck,
+    output wire                           spi_mosi,
+    input  wire                           spi_miso,
+    output wire                           spi_cs_n,
+    input  wire                           i2c_scl_i,
+    output wire                           i2c_scl_o,
+    output wire                           i2c_scl_t,
+    input  wire                           i2c_sda_i,
+    output wire                           i2c_sda_o,
+    output wire                           i2c_sda_t,
     (* X_INTERFACE_INFO = "xilinx.com:signal:interrupt:1.0 done_irq INTERRUPT" *)
     (* X_INTERFACE_PARAMETER = "SENSITIVITY LEVEL_HIGH" *)
     output wire                           done_irq
@@ -76,6 +93,7 @@ module riscv_soc_axi #(
 
     // ---------------- control state ----------------
     reg         hold;              // 1 = RISC-V in reset
+    reg         ext_irq;           // Phase 7: PS -> PLIC source 6
     reg         done;
     reg  [31:0] cycles;
     reg  [31:0] tohost_r;
@@ -107,6 +125,7 @@ module riscv_soc_axi #(
             s_axi_wready  <= 1'b0;
             s_axi_bvalid  <= 1'b0;
             hold          <= 1'b1;
+            ext_irq       <= 1'b0;
             imem_we       <= 1'b0;
             imem_waddr    <= 10'd0;
             imem_wdata    <= 32'd0;
@@ -128,7 +147,8 @@ module riscv_soc_axi #(
                     imem_waddr <= awaddr[11:2];
                     imem_wdata <= s_axi_wdata;
                 end else if (awaddr == REG_CTRL && s_axi_wstrb[0]) begin
-                    hold <= s_axi_wdata[0];
+                    hold    <= s_axi_wdata[0];
+                    ext_irq <= s_axi_wdata[1];
                 end
                 // writes to read-only / unmapped offsets are ignored
             end else if (s_axi_bvalid && s_axi_bready) begin
@@ -166,7 +186,7 @@ module riscv_soc_axi #(
             if (s_axi_arvalid && s_axi_arready) begin
                 s_axi_rvalid <= 1'b1;
                 case (araddr)
-                    REG_CTRL:   s_axi_rdata <= {31'd0, hold};
+                    REG_CTRL:   s_axi_rdata <= {30'd0, ext_irq, hold};
                     REG_STATUS: s_axi_rdata <= {30'd0, done, ~cpu_reset};
                     REG_PC:     s_axi_rdata <= dbg_pc;
                     REG_CYCLES: s_axi_rdata <= cycles;
@@ -182,6 +202,12 @@ module riscv_soc_axi #(
     end
 
     // ---------------- the RISC-V SoC ----------------
+    wire scl_oe, sda_oe;
+    assign i2c_scl_o = 1'b0;           // open drain: only ever drive low
+    assign i2c_scl_t = ~scl_oe;
+    assign i2c_sda_o = 1'b0;
+    assign i2c_sda_t = ~sda_oe;
+
     top_soc #(
         .UART_CLKS_PER_BIT(UART_CLKS_PER_BIT),
         .IMEM_INIT_FILE("")
@@ -189,9 +215,14 @@ module riscv_soc_axi #(
         .clk(aclk),
         .reset(cpu_reset),
         .uart_tx_pin(uart_tx),
+        .uart_rx_pin(uart_rx),
         .gpio_out(gpio_out),
         .gpio_in(gpio_in),
-        .ext_irq(1'b0),
+        .pwm_out(pwm_out),
+        .spi_sck(spi_sck), .spi_mosi(spi_mosi), .spi_miso(spi_miso), .spi_cs_n(spi_cs_n),
+        .i2c_scl_i(i2c_scl_i), .i2c_scl_oe(scl_oe),
+        .i2c_sda_i(i2c_sda_i), .i2c_sda_oe(sda_oe),
+        .ext_irq(ext_irq),
         .imem_we(imem_we),
         .imem_waddr(imem_waddr),
         .imem_wdata(imem_wdata),

@@ -2,6 +2,8 @@
 
 // =============================================================
 // control_unit.v  –  Phase 5: added Zicsr + MRET + ECALL
+//                    Phase 7: EBREAK, WFI (NOP), FENCE (NOP), illegal
+//                             instruction detection
 // =============================================================
 module control_unit(
     input reset,                    // Reset signal
@@ -9,6 +11,7 @@ module control_unit(
     input [2:0] funct3,            // function 3 field
     input [6:0] opcode,            // opcode field
     input [11:0] csr_addr_field,   // instruction[31:20] for CSR address
+    input        rs1_rd_nonzero,   // Phase 7: instr[19:15] | instr[11:7] != 0
     output reg [5:0] alu_control,   // ALU control
     output reg lb,                  // Load enable
     output reg mem_to_reg,          // Memory to register
@@ -29,7 +32,9 @@ module control_unit(
     output reg [1:0] csr_op,        // 01=WRITE 10=SET 11=CLEAR
     output reg csr_use_imm,         // 1=use zimm (rs1 field as 5-bit imm)
     output reg mret_en,             // MRET instruction
-    output reg ecall_en             // ECALL instruction
+    output reg ecall_en,            // ECALL instruction
+    output reg ebreak_en,           // Phase 7: EBREAK instruction
+    output reg illegal              // Phase 7: illegal / unsupported encoding
 );
 
     // Default values for all control signals
@@ -56,6 +61,8 @@ module control_unit(
         csr_use_imm   = 0;
         mret_en       = 0;
         ecall_en      = 0;
+        ebreak_en     = 0;
+        illegal       = 0;
 
         if (reset) begin
             // All signals stay at default zeros on reset
@@ -64,6 +71,8 @@ module control_unit(
                 // R‑type instructions
                 7'b0110011: begin
                     reg_write = 1;
+                    if (!(funct7 == 7'b0000000 || (funct7 == 7'b0100000 && (funct3 == 3'b000 || funct3 == 3'b101))))
+                        illegal = 1;   // incl. M extension (not implemented yet)
                     case (funct3)
                         3'b000: alu_control = (funct7 == 7'b0000000) ? 6'b000001 : // ADD
                                          (funct7 == 7'b0100000) ? 6'b000010 : 6'b0; // SUB
@@ -81,6 +90,9 @@ module control_unit(
                 // I‑type ALU immediate
                 7'b0010011: begin
                     reg_write = 1;
+                    if ((funct3 == 3'b001 && funct7 != 7'b0000000) ||
+                        (funct3 == 3'b101 && funct7 != 7'b0000000 && funct7 != 7'b0100000))
+                        illegal = 1;                 // bad shift-immediate encoding
                     case (funct3)
                         3'b000: alu_control = 6'b001011; // ADDI
                         3'b001: alu_control = 6'b001100; // SLLI
@@ -98,6 +110,7 @@ module control_unit(
                 // FIX: Use ADDI ALU path (6'b001011) to compute: addr = rs1 + sign_extend(imm)
                 // This is the correct RISC-V effective address calculation.
                 7'b0000011: begin
+                    if (funct3 == 3'b011 || funct3 == 3'b110 || funct3 == 3'b111) illegal = 1;
                     mem_to_reg = 1;
                     lb = 1;
                     reg_write = 1;
@@ -107,6 +120,7 @@ module control_unit(
                 // FIX: Use ADDI ALU path (6'b001011) to compute: addr = rs1 + sign_extend(imm)
                 // The 'sw' signal enables the write; the ALU just computes the address.
                 7'b0100011: begin
+                    if (funct3[2] || funct3[1:0] == 2'b11) illegal = 1;
                     sw = 1;
                     reg_write = 0;
                     alu_control = 6'b001011; // ADDI: addr = rs1 + imm (all store widths)
@@ -121,7 +135,7 @@ module control_unit(
                         3'b101: begin bgeq_control = 1; alu_control = 6'b011111; end // BGE (signed)
                         3'b110: begin bltu_control = 1; alu_control = 6'b100110; end // BLTU (unsigned)
                         3'b111: begin bgeu_control = 1; alu_control = 6'b100111; end // BGEU (unsigned)
-                        default: ;
+                        default: illegal = 1;
                     endcase
                 end
                 // LUI
@@ -154,16 +168,19 @@ module control_unit(
                 //   from immediate (1) variants; funct3[1:0] gives the op.
                 7'b1110011: begin
                     if (funct3 == 3'b000) begin
-                        // Privileged: ECALL or MRET
-                        // MRET: instr[31:20] = 12'b001100000010
-                        if (csr_addr_field == 12'h302) begin
-                            mret_en   = 1;
-                            reg_write = 0;
-                        end else begin
-                            // ECALL (and EBREAK treated as ECALL for simplicity)
-                            ecall_en  = 1;
-                            reg_write = 0;
+                        // Privileged (Phase 7: full decode, rs1/rd must be 0)
+                        case (csr_addr_field)
+                            12'h000: ecall_en  = 1;   // ECALL
+                            12'h001: ebreak_en = 1;   // EBREAK
+                            12'h302: mret_en   = 1;   // MRET
+                            12'h105: ;                // WFI: executes as a NOP
+                            default: illegal   = 1;
+                        endcase
+                        if (rs1_rd_nonzero) begin
+                            ecall_en = 0; ebreak_en = 0; mret_en = 0; illegal = 1;
                         end
+                    end else if (funct3 == 3'b100) begin
+                        illegal = 1;                  // reserved SYSTEM funct3
                     end else begin
                         // Zicsr: CSR read/modify/write
                         csr_en      = 1;
@@ -177,9 +194,9 @@ module control_unit(
                         endcase
                     end
                 end
-                default: begin
-                    // Keep defaults (zeros)
-                end
+                // FENCE / FENCE.I: single in-order hart, no caches -> NOP
+                7'b0001111: ;
+                default: illegal = 1;          // Phase 7: unknown opcode
             endcase
         end
     end

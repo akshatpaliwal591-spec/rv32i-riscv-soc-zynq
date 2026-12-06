@@ -161,7 +161,7 @@ after_sub:
 
 # ---- test 11: unmapped address -> default slave, no hang ----
         li    gp, 11
-        lui   t0, 0x50            # 0x00050000 is not mapped
+        lui   t0, 0x1000          # 0x01000000 is not mapped (Phase 7: 0x0005_0000 is now PWM)
         sw    t1, 0(t0)           # must complete (DECERR ignored)
         lw    t2, 0(t0)
         li    t3, 0xDEADBEEF

@@ -1,184 +1,155 @@
 `timescale 1ns / 1ps
 
 // =============================================================
-// csr_file.v  –  Machine-Mode CSR Register File (Phase 5)
+// csr_file.v  –  Machine-mode CSR file (Phase 7)
 // =============================================================
-// PURPOSE:
-//   Implements the RISC-V M-mode minimum CSR set required for
-//   exception and interrupt handling (Zicsr extension).
+// Phase 7 changes (see phase7_changes/DESIGN.md):
+//   * Standard interrupt sources: MSIP(3) / MTIP(7) / MEIP(11) come from
+//     the CLINT and PLIC. The custom mtimecmp CSR 0x321 is removed.
+//   * mip mirrors the interrupt lines; mie has MSIE/MTIE/MEIE.
+//   * mtvec MODE: 0 = direct, 1 = vectored (BASE + 4*cause for IRQs).
+//   * mtval, misa, minstret(h), read-only cycle/instret shadows, ID CSRs.
+//   * A CSR write and a trap in the same cycle both take effect (the
+//     pipeline guarantees they never touch the same instruction).
 //
-// CSR ADDRESS MAP (subset implemented):
-//   0x300  mstatus   – Machine Status (global interrupt enable)
-//   0x304  mie       – Machine Interrupt Enable (per-source)
-//   0x305  mtvec     – Trap Vector Base Address
-//   0x340  mscratch  – Scratch Register for trap handlers
-//   0x341  mepc      – Machine Exception Program Counter
-//   0x342  mcause    – Machine Cause Register
-//   0x344  mip       – Machine Interrupt Pending (read-only view)
-//   0xB00  mcycle    – Cycle counter low 32 bits
-//   0xB80  mcycleh   – Cycle counter high 32 bits
-//   0xF14  mhartid   – Hardware Thread ID (hardwired to 0)
-//   0x321  mtimecmp  – Timer compare threshold (custom extension)
-//
-// OPERATION CODES (csr_op):
-//   2'b00  NOP   – no write
-//   2'b01  WRITE – CSR  = src
-//   2'b10  SET   – CSR |= src
-//   2'b11  CLEAR – CSR &= ~src
-//
-// INTERVIEW POINT:
-//   "CSRs use atomic read-modify-write: the OLD value is returned
-//    to rd in the same cycle that the NEW value is written. This
-//    prevents any race condition when swapping context in a trap
-//    handler (e.g., mscratch swap pattern)."
+//   0x300 mstatus  MIE(3) MPIE(7), MPP(12:11) reads 3 (M-mode only)
+//   0x301 misa     RV32I (read-only)
+//   0x304 mie      0x305 mtvec   0x340 mscratch  0x341 mepc
+//   0x342 mcause   0x343 mtval   0x344 mip (read-only)
+//   0xB00/0xB80 mcycle(h)   0xB02/0xB82 minstret(h)
+//   0xC00/0xC80 cycle(h)    0xC02/0xC82 instret(h)  (read-only)
+//   0xF11-0xF14 mvendorid, marchid, mimpid, mhartid = 0
 // =============================================================
 
 module csr_file (
     input         clk,
     input         rst,
 
-    // ─── CSR READ port (combinational, driven by ID stage) ────
-    input  [11:0] csr_raddr,       // read address  (instruction_ID[31:20])
-    output reg [31:0] csr_rdata,   // old value returned to ID stage
+    // read port (ID stage, combinational)
+    input  [11:0] csr_raddr,
+    output reg [31:0] csr_rdata,
 
-    // ─── CSR WRITE port (driven by WB stage) ───────────────
-    input  [11:0] csr_waddr,       // write address (csr_addr_WB)
-    input  [31:0] csr_wdata,       // computed new value
-    input         csr_en,          // 1 = valid CSR write this cycle
+    // write port (WB stage)
+    input  [11:0] csr_waddr,
+    input  [31:0] csr_wdata,
+    input         csr_en,
 
-    // ─── Trap injection port (driven by pipeline trap FSM) ────
-    input         trap_en,         // Pulse: save PC/cause, jump to mtvec
-    input  [31:0] trap_epc,        // PC of trapping instruction
-    input  [31:0] trap_cause,      // mcause value (interrupt bit + cause code)
+    // trap entry (EX stage)
+    input         trap_en,
+    input  [31:0] trap_epc,
+    input  [31:0] trap_cause,
+    input  [31:0] trap_val,
 
-    // ─── MRET port ─────────────────────────────────────────────
-    input         mret_en,         // Pulse: restore MIE from MPIE, return to mepc
-    output [31:0] mepc_out,        // mepc register for MRET PC redirect
+    // MRET (EX stage)
+    input         mret_en,
 
-    // ─── Interrupt outputs ──────────────────────────────────────
-    output        timer_irq,       // mcycle >= mtimecmp AND enabled
-    output        mstatus_mie,     // current value of mstatus.MIE (bit 3)
-    output        mie_mtie,        // current value of mie.MTIE (bit 7)
+    // retired-instruction pulse (WB stage)
+    input         instret_inc,
 
-    // ─── External IRQ input (from top_soc) ─────────────────────
-    input         ext_irq,         // future: MEIP from PLIC (not used in Phase 5)
-    
-    // ─── Dedicated register outputs for trap redirect ───────────
-    output [31:0] mtvec_out        // direct mtvec output for trap PC redirect
+    // interrupt lines
+    input         irq_msip,
+    input         irq_mtip,
+    input         irq_meip,
+
+    // to the trap logic
+    output        mstatus_mie,
+    output [31:0] irq_pending,     // mip & mie
+    output [31:0] mtvec_out,
+    output [31:0] mepc_out
 );
 
-    // ─────────────────────────────────────────────────────────────
-    // CSR Storage Registers
-    // ─────────────────────────────────────────────────────────────
-    reg [31:0] mstatus_reg;    // [3]=MIE, [7]=MPIE
-    reg [31:0] mie_reg;        // [7]=MTIE (Machine Timer Interrupt Enable)
-    reg [31:0] mtvec_reg;      // trap vector base
-    reg [31:0] mscratch_reg;   // scratch for handlers
-    reg [31:0] mepc_reg;       // exception return address
-    reg [31:0] mcause_reg;     // cause code
-    reg [31:0] mtimecmp_reg;   // timer compare (custom CSR 0x321)
-    reg [31:0] mcycle_reg;     // cycle counter low word
-    reg [31:0] mcycleh_reg;    // cycle counter high word
+    reg        mie_bit, mpie_bit;           // mstatus.MIE / MPIE
+    reg [31:0] mie_reg;
+    reg [31:0] mtvec_reg;
+    reg [31:0] mscratch_reg;
+    reg [31:0] mepc_reg;
+    reg [31:0] mcause_reg;
+    reg [31:0] mtval_reg;
+    reg [63:0] mcycle;
+    reg [63:0] minstret;
 
-    // mhartid is hardwired to 0 (single-hart processor)
-    // mip is synthesised from pending interrupt flags (read-only)
+    wire [31:0] mstatus_val = {19'b0, 2'b11, 3'b0, mpie_bit, 3'b0, mie_bit, 3'b0};
+    wire [31:0] mip_val     = {20'b0, irq_meip, 3'b0, irq_mtip, 3'b0, irq_msip, 3'b0};
 
-    // ─────────────────────────────────────────────────────────────
-    // Free-Running Cycle Counter (mcycle / mcycleh)
-    // ─────────────────────────────────────────────────────────────
-    // Phase 6: mcycle/mcycleh are now written ONLY in this block. Before,
-    // the CSR write port below also assigned them, i.e. two always blocks
-    // drove the same register (multi-driven net -> Vivado synthesis error).
-    wire csr_write_ok = csr_en && !trap_en && !mret_en;
+    assign mstatus_mie = mie_bit;
+    assign irq_pending = mip_val & mie_reg;
+    assign mtvec_out   = mtvec_reg;
+    assign mepc_out    = mepc_reg;
 
-    always @(posedge clk) begin
-        if (rst) begin
-            mcycle_reg  <= 32'd0;
-            mcycleh_reg <= 32'd0;
-        end else if (csr_write_ok && csr_waddr == 12'hB00) begin
-            mcycle_reg  <= csr_wdata;                 // software write of mcycle
-        end else if (csr_write_ok && csr_waddr == 12'hB80) begin
-            mcycleh_reg <= csr_wdata;                 // software write of mcycleh
-            mcycle_reg  <= mcycle_reg + 1;
-        end else begin
-            // 64-bit ripple increment
-            if (mcycle_reg == 32'hFFFFFFFF)
-                mcycleh_reg <= mcycleh_reg + 1;
-            mcycle_reg <= mcycle_reg + 1;
-        end
-    end
-
-    // ─────────────────────────────────────────────────────────────
-    // Timer IRQ: fires when mcycle >= mtimecmp and timer IE is set
-    // ─────────────────────────────────────────────────────────────
-    assign timer_irq    = (mcycle_reg >= mtimecmp_reg) && (mtimecmp_reg != 32'd0)
-                          && mie_reg[7] && mstatus_reg[3];
-    assign mstatus_mie  = mstatus_reg[3];
-    assign mie_mtie     = mie_reg[7];
-    assign mepc_out     = mepc_reg;
-    assign mtvec_out    = mtvec_reg;
-
-    // ─────────────────────────────────────────────────────────────
-    // Combinational Read Port  (used in ID stage to get old value)
-    // ─────────────────────────────────────────────────────────────
-    // mip is a read-only synthesised register showing pending IRQs
-    wire [31:0] mip_val = {24'b0, timer_irq, 3'b0, ext_irq, 3'b0};
-
+    // ---------------- read ----------------
     always @(*) begin
         case (csr_raddr)
-            12'h300: csr_rdata = mstatus_reg;
+            12'h300: csr_rdata = mstatus_val;
+            12'h301: csr_rdata = 32'h4000_0100;          // MXL=1 (32-bit), I
             12'h304: csr_rdata = mie_reg;
             12'h305: csr_rdata = mtvec_reg;
             12'h340: csr_rdata = mscratch_reg;
             12'h341: csr_rdata = mepc_reg;
             12'h342: csr_rdata = mcause_reg;
+            12'h343: csr_rdata = mtval_reg;
             12'h344: csr_rdata = mip_val;
-            12'hB00: csr_rdata = mcycle_reg;
-            12'hB80: csr_rdata = mcycleh_reg;
-            12'hF14: csr_rdata = 32'd0;         // mhartid hardwired to 0
-            12'h321: csr_rdata = mtimecmp_reg;
-            default: csr_rdata = 32'd0;
+            12'hB00, 12'hC00: csr_rdata = mcycle[31:0];
+            12'hB80, 12'hC80: csr_rdata = mcycle[63:32];
+            12'hB02, 12'hC02: csr_rdata = minstret[31:0];
+            12'hB82, 12'hC82: csr_rdata = minstret[63:32];
+            default: csr_rdata = 32'd0;                  // incl. mvendorid..mhartid
         endcase
     end
 
-    // ─────────────────────────────────────────────────────────────
-    // Synchronous Write Port + Trap/MRET Injection
-    // Priority: trap_en > mret_en > csr_en (instruction write)
-    // ─────────────────────────────────────────────────────────────
+    wire wr = csr_en;
+
+    // ---------------- counters ----------------
     always @(posedge clk) begin
         if (rst) begin
-            mstatus_reg  <= 32'd0;
+            mcycle   <= 64'd0;
+            minstret <= 64'd0;
+        end else begin
+            if (wr && csr_waddr == 12'hB00)      mcycle <= {mcycle[63:32], csr_wdata};
+            else if (wr && csr_waddr == 12'hB80) mcycle <= {csr_wdata, mcycle[31:0]};
+            else                                 mcycle <= mcycle + 1'b1;
+
+            if (wr && csr_waddr == 12'hB02)      minstret <= {minstret[63:32], csr_wdata};
+            else if (wr && csr_waddr == 12'hB82) minstret <= {csr_wdata, minstret[31:0]};
+            else if (instret_inc)                minstret <= minstret + 1'b1;
+        end
+    end
+
+    // ---------------- machine registers ----------------
+    always @(posedge clk) begin
+        if (rst) begin
+            mie_bit      <= 1'b0;
+            mpie_bit     <= 1'b0;
             mie_reg      <= 32'd0;
             mtvec_reg    <= 32'd0;
             mscratch_reg <= 32'd0;
             mepc_reg     <= 32'd0;
             mcause_reg   <= 32'd0;
-            mtimecmp_reg <= 32'd0;
-        end else if (trap_en) begin
-            // ── Hardware trap: save context, disable interrupts ──
-            // Save current MIE → MPIE, clear MIE (atomically)
-            mstatus_reg <= {mstatus_reg[31:8], mstatus_reg[3], 3'b0, 1'b0, mstatus_reg[2:0]};
-            mepc_reg    <= trap_epc;
-            mcause_reg  <= trap_cause;
-            // mtvec is not changed by the trap itself
-        end else if (mret_en) begin
-            // ── MRET: restore MIE from MPIE, set MPIE=1 ──
-            mstatus_reg <= {mstatus_reg[31:8], 1'b1, mstatus_reg[6:4], mstatus_reg[7], mstatus_reg[2:0]};
-        end else if (csr_en) begin
-            // ── Normal CSR instruction write ──
-            case (csr_waddr)
-                12'h300: mstatus_reg  <= csr_wdata;
-                12'h304: mie_reg      <= csr_wdata;
-                12'h305: mtvec_reg    <= csr_wdata;
-                12'h340: mscratch_reg <= csr_wdata;
-                12'h341: mepc_reg     <= csr_wdata;
-                12'h342: mcause_reg   <= csr_wdata;
-                // 0x344 mip is read-only, writes are ignored
-                // 0xB00/0xB80 mcycle/mcycleh: written in the counter block above
-                12'h321: mtimecmp_reg <= csr_wdata;
-                // mhartid (0xF14) is read-only, writes ignored
-                default: ; // ignore writes to unimplemented CSRs
-            endcase
+            mtval_reg    <= 32'd0;
+        end else begin
+            // instruction write (older than anything in EX)
+            if (wr) begin
+                case (csr_waddr)
+                    12'h300: begin mie_bit <= csr_wdata[3]; mpie_bit <= csr_wdata[7]; end
+                    12'h304: mie_reg      <= csr_wdata & 32'h0000_0888;
+                    12'h305: mtvec_reg    <= {csr_wdata[31:2], 1'b0, csr_wdata[0]};
+                    12'h340: mscratch_reg <= csr_wdata;
+                    12'h341: mepc_reg     <= {csr_wdata[31:2], 2'b00};
+                    12'h342: mcause_reg   <= csr_wdata;
+                    12'h343: mtval_reg    <= csr_wdata;
+                    default: ;
+                endcase
+            end
+            // trap / mret (younger instruction in EX) – applied last
+            if (trap_en) begin
+                mpie_bit   <= mie_bit;
+                mie_bit    <= 1'b0;
+                mepc_reg   <= trap_epc;
+                mcause_reg <= trap_cause;
+                mtval_reg  <= trap_val;
+            end else if (mret_en) begin
+                mie_bit  <= mpie_bit;
+                mpie_bit <= 1'b1;
+            end
         end
     end
 

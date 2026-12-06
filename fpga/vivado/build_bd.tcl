@@ -15,10 +15,16 @@
 #     pl_clk0 (freq MHz) --> every aclk ;  proc_sys_reset --> aresetn
 #     pl_ps_irq0 <-- riscv_soc_axi_0/done_irq
 #   gpio_in_const (xlconstant, gpio_in value) --> riscv_soc_axi_0/gpio_in
-#   system_ila_0 probes: uart_tx, gpio_out[7:0], done_irq          (ila=1)
+#   Phase 7 loopbacks inside the PL (no FPGA pins needed):
+#     uart_tx --> uart_rx        spi_mosi --> spi_miso
+#     i2c_scl_t --> i2c_scl_i    i2c_sda_t --> i2c_sda_i   (pulled-up, idle bus)
+#   system_ila_0 probes: uart_tx, gpio_out[7:0], done_irq, pwm_out[3:0],
+#                        spi_sck                                    (ila=1)
 #
 # No FPGA pin is used, so no XDC file is needed and the same script works on
-# every Zynq UltraScale+ board.
+# every Zynq UltraScale+ board. To drive real pins instead, make the ports
+# external (make_bd_pins_external) and add an XDC for your board; for I2C
+# use one IOBUF per line (O = *_o, T = *_t, I -> *_i).
 #
 # Outputs (fpga/build/):
 #   vivado_<board>/riscv_zynq.xpr     Vivado project (open it in the GUI)
@@ -84,6 +90,13 @@ set gin [create_bd_cell -type ip -vlnv [latest_vlnv xilinx.com:ip:xlconstant] gp
 set_property -dict [list CONFIG.CONST_WIDTH {8} CONFIG.CONST_VAL [expr {$OPT(gpio_in)}]] $gin
 connect_bd_net [get_bd_pins gpio_in_const/dout] [get_bd_pins ${IP_NAME}_0/gpio_in]
 
+# Phase 7: loopbacks so the UART / SPI test programs run without wiring
+connect_bd_net [get_bd_pins ${IP_NAME}_0/uart_tx]   [get_bd_pins ${IP_NAME}_0/uart_rx]
+connect_bd_net [get_bd_pins ${IP_NAME}_0/spi_mosi]  [get_bd_pins ${IP_NAME}_0/spi_miso]
+# I2C with nothing attached: a released line (t = 1) reads 1, as with a pull-up
+connect_bd_net [get_bd_pins ${IP_NAME}_0/i2c_scl_t] [get_bd_pins ${IP_NAME}_0/i2c_scl_i]
+connect_bd_net [get_bd_pins ${IP_NAME}_0/i2c_sda_t] [get_bd_pins ${IP_NAME}_0/i2c_sda_i]
+
 # ---------------------------------------------------------------- AXI + clock + reset
 apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
     Clk_master {Auto} Clk_slave {Auto} Clk_xbar {Auto} \
@@ -106,18 +119,22 @@ if {$OPT(ila)} {
     set ila [create_bd_cell -type ip -vlnv [latest_vlnv xilinx.com:ip:system_ila] system_ila_0]
     set_property -dict [list \
         CONFIG.C_MON_TYPE {NATIVE} \
-        CONFIG.C_NUM_OF_PROBES {3} \
+        CONFIG.C_NUM_OF_PROBES {5} \
         CONFIG.C_PROBE0_WIDTH {1} \
         CONFIG.C_PROBE1_WIDTH {8} \
         CONFIG.C_PROBE2_WIDTH {1} \
+        CONFIG.C_PROBE3_WIDTH {4} \
+        CONFIG.C_PROBE4_WIDTH {1} \
         CONFIG.C_DATA_DEPTH {4096} \
     ] $ila
     connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]  [get_bd_pins system_ila_0/clk]
     connect_bd_net [get_bd_pins ${IP_NAME}_0/uart_tx]       [get_bd_pins system_ila_0/probe0]
     connect_bd_net [get_bd_pins ${IP_NAME}_0/gpio_out]      [get_bd_pins system_ila_0/probe1]
     connect_bd_net [get_bd_pins ${IP_NAME}_0/done_irq]      [get_bd_pins system_ila_0/probe2]
+    connect_bd_net [get_bd_pins ${IP_NAME}_0/pwm_out]       [get_bd_pins system_ila_0/probe3]
+    connect_bd_net [get_bd_pins ${IP_NAME}_0/spi_sck]       [get_bd_pins system_ila_0/probe4]
 } else {
-    puts "INFO: ila=0, uart_tx and gpio_out are left unconnected (they will be optimised away)"
+    puts "INFO: ila=0, gpio_out / pwm_out / spi_sck / spi_cs_n are left unconnected"
 }
 
 # ---------------------------------------------------------------- address map

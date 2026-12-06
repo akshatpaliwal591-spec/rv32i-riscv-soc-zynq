@@ -61,7 +61,12 @@ module tb_top;
         .uart_tx_pin(uart_tx_pin),
         .gpio_out(gpio_out),
         .gpio_in(gpio_in),
-        .ext_irq(1'b0),          // Phase 5: no external IRQ in this testbench
+        // Phase 7 pins: idle levels (interrupt/peripheral tests are in tb_soc.sv)
+        .uart_rx_pin(1'b1),
+        .pwm_out(),
+        .spi_sck(), .spi_mosi(), .spi_miso(1'b0), .spi_cs_n(),
+        .i2c_scl_i(1'b1), .i2c_scl_oe(), .i2c_sda_i(1'b1), .i2c_sda_oe(),
+        .ext_irq(1'b0),
         .imem_we(1'b0),
         .imem_waddr(10'd0),
         .imem_wdata(32'd0),

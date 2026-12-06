@@ -2,6 +2,8 @@
 
 // =============================================================
 // top_riscv.v  –  Phase 5: CSR datapath + Trap/Interrupt FSM
+//                 Phase 7: precise traps in EX, CLINT/PLIC interrupts,
+//                          EBREAK / illegal instruction, valid bits
 // =============================================================
 // KEY ADDITIONS (Phase 5):
 //   1. Instantiates csr_file (CSR register file)
@@ -27,8 +29,10 @@ module top_riscv #(
     input  [31:0] mem_rd_data,
     input         mem_stall,
 
-    // Phase 5: External interrupt input (from top_soc, e.g. GPIO IRQ)
-    input         ext_irq,
+    // Phase 7: standard machine interrupt lines (CLINT / PLIC)
+    input         irq_msip,          // software  interrupt (CLINT msip)
+    input         irq_mtip,          // timer     interrupt (CLINT mtime >= mtimecmp)
+    input         irq_meip,          // external  interrupt (PLIC)
 
     // Phase 6: instruction-memory load port + debug
     input         imem_we,
@@ -46,17 +50,18 @@ module top_riscv #(
     wire branch_taken_EX;
     wire [31:0] branch_target_EX;
 
-    // Phase 5: Trap/MRET PC override
-    wire        trap_flush;           // flush all stages on trap
-    wire        mret_flush;           // flush all stages on MRET
-    wire [31:0] mtvec_out_wire;       // mtvec: trap redirect destination
+    // Phase 7: traps and MRET are resolved in EX (see the trap logic at the
+    // bottom of this file and phase7_changes/DESIGN.md)
+    wire        trap_flush;           // take a trap now (EX instruction killed)
+    wire        mret_flush;           // execute MRET now (redirect to mepc)
+    wire        sys_wait;             // trap/MRET waits for older CSR writes
+    wire        kill_EX;              // EX instruction becomes a bubble
+    wire [31:0] trap_pc;              // mtvec (direct or vectored)
     wire [31:0] mepc_out_wire;        // mepc:  MRET redirect destination
-    // These are driven by continuous assigns after csr_file instantiation
-    wire [31:0] trap_pc = mtvec_out_wire;
     wire [31:0] mret_pc = mepc_out_wire;
 
-    // Combined stall (AXI backpressure)
-    wire combined_pc_stall = stall_pc | mem_stall;
+    // Combined stall (AXI backpressure, load-use, waiting trap/MRET)
+    wire combined_pc_stall = stall_pc | mem_stall | sys_wait;
 
     // PC source mux: trap > mret > branch > normal
     wire        use_trap    = trap_flush;
@@ -99,8 +104,9 @@ module top_riscv #(
     wire if_id_stall;
     wire if_id_flush;
     
-    wire combined_if_id_stall = if_id_stall | mem_stall;
-    // Phase 5: also flush IF/ID on trap or MRET
+    // Phase 7: a trap/MRET flush must win over the load-use stall (if_id_reg
+    // gives stall priority), otherwise a stale instruction survives (bug T4).
+    wire combined_if_id_stall = (if_id_stall | mem_stall | sys_wait) & ~(trap_flush | mret_flush);
     wire combined_if_id_flush = if_id_flush | trap_flush | mret_flush;
 
     if_id_reg if_id(
@@ -133,6 +139,8 @@ module top_riscv #(
     wire       csr_use_imm_ID;
     wire       mret_en_ID;
     wire       ecall_en_ID;
+    wire       ebreak_en_ID;          // Phase 7
+    wire       illegal_ID;            // Phase 7
     wire [11:0] csr_addr_ID = instruction_ID[31:20];  // CSR address field
 
     control_unit cu(
@@ -141,6 +149,7 @@ module top_riscv #(
         .funct3(instruction_ID[14:12]),
         .opcode(instruction_ID[6:0]),
         .csr_addr_field(csr_addr_ID),
+        .rs1_rd_nonzero(|{instruction_ID[19:15], instruction_ID[11:7]}),
         .alu_control(alu_control_ID),
         .lb(lb_ID),
         .mem_to_reg(mem_to_reg_ID),
@@ -160,7 +169,9 @@ module top_riscv #(
         .csr_op(csr_op_ID),
         .csr_use_imm(csr_use_imm_ID),
         .mret_en(mret_en_ID),
-        .ecall_en(ecall_en_ID)
+        .ecall_en(ecall_en_ID),
+        .ebreak_en(ebreak_en_ID),
+        .illegal(illegal_ID)
     );
 
     wire [31:0] imm_val_ID;
@@ -201,6 +212,7 @@ module top_riscv #(
     wire id_ex_flush;
     // Phase 5: flush ID/EX on trap or MRET too
     wire combined_id_ex_flush = id_ex_flush | trap_flush | mret_flush;
+    wire combined_id_ex_stall = mem_stall | sys_wait;           // Phase 7
     
     wire [5:0] alu_control_EX;
     wire lb_EX, sw_EX, lui_control_EX, auipc_en_EX, jump_EX, jalr_en_EX;
@@ -224,7 +236,7 @@ module top_riscv #(
         .clk(clk),
         .rst(reset),
         .flush(combined_id_ex_flush),
-        .stall(mem_stall),
+        .stall(combined_id_ex_stall),
         
         .alu_control_in(alu_control_ID),
         .lb_in(lb_ID),
@@ -407,17 +419,19 @@ module top_riscv #(
         .rst(reset),
         .stall(mem_stall),
         
-        .lb_in(lb_EX),
-        .sw_in(sw_EX),
+        // Phase 7: kill_EX turns the EX instruction into a bubble (trap taken
+        // on it, or it is an ECALL/MRET still waiting) - fixes bug T1.
+        .lb_in(lb_EX & ~kill_EX),
+        .sw_in(sw_EX & ~kill_EX),
         .store_width_in(store_width_EX),
-        .reg_write_in(reg_write_EX),
-        .mem_to_reg_in(mem_to_reg_EX),
-        .csr_en_in(csr_en_EX),
+        .reg_write_in(reg_write_EX & ~kill_EX),
+        .mem_to_reg_in(mem_to_reg_EX & ~kill_EX),
+        .csr_en_in(csr_en_EX & ~kill_EX),
         .csr_op_in(csr_op_EX),
         .csr_addr_in(csr_waddr_EX),               // Phase 6: 0x000 when write suppressed
         .csr_wdata_in(csr_wdata_EX),
         .csr_rdata_in(csr_rdata_EX_fwd),          // Phase 6: forwarded old value -> rd
-        .mret_en_in(mret_en_EX),
+        .mret_en_in(1'b0),                        // Phase 7: MRET handled in EX
         
         .alu_result_in(ex_result_final),
         .read_data2_in(alu_src2_fwd),
@@ -573,63 +587,97 @@ module top_riscv #(
                                                alu_result_WB;
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Phase 5: CSR File Instantiation
+    // Phase 7: valid bits (bubbles vs. real instructions) - fixes bug T5
     // ─────────────────────────────────────────────────────────────────────────
-    // Interrupt / trap detection signals
-    wire timer_irq;
-    wire mstatus_mie;
-    wire mie_mtie;
-    // mtvec_out_wire and mepc_out_wire already declared at top of module
+    // These follow exactly the same stall/flush rules as the pipeline
+    // registers they shadow.
+    reg valid_ID, valid_EX, valid_MEM, valid_WB;
+    reg ebreak_EX, illegal_EX;
 
+    always @(posedge clk) begin
+        if (reset) begin
+            valid_ID <= 1'b0; valid_EX <= 1'b0; valid_MEM <= 1'b0; valid_WB <= 1'b0;
+            ebreak_EX <= 1'b0; illegal_EX <= 1'b0;
+        end else begin
+            if (!combined_if_id_stall)
+                valid_ID <= ~combined_if_id_flush;
+            if (!combined_id_ex_stall) begin
+                if (combined_id_ex_flush) begin
+                    valid_EX <= 1'b0; ebreak_EX <= 1'b0; illegal_EX <= 1'b0;
+                end else begin
+                    valid_EX   <= valid_ID;
+                    ebreak_EX  <= ebreak_en_ID & valid_ID;
+                    illegal_EX <= illegal_ID   & valid_ID;   // bubbles decode as 0x00000000
+                end
+            end
+            if (!mem_stall) begin
+                valid_MEM <= valid_EX & ~kill_EX;
+                valid_WB  <= valid_MEM;
+            end
+        end
+    end
 
-    // Trap FSM:
-    // An interrupt is pending if the timer fires (global MIE already in timer_irq)
-    // An exception is triggered by ECALL in EX stage (ecall_en_EX)
-    // Priority: interrupt > ecall
-    // We detect traps at EX stage (earliest reliable detection point)
-    wire ecall_in_EX = ecall_en_EX;
-    wire trap_pending = timer_irq | ecall_in_EX;
+    // ─────────────────────────────────────────────────────────────────────────
+    // Phase 7: trap / interrupt / MRET logic (all decided in EX)
+    // ─────────────────────────────────────────────────────────────────────────
+    wire        mstatus_mie;
+    wire [31:0] irq_pending;          // mip & mie
+    wire [31:0] mtvec_out_wire;
 
-    // trap_flush: pulse for one cycle (prevent double-trap)
-    // We only trap when the pipeline is not already stalled by AXI
-    assign trap_flush = trap_pending & ~mem_stall;
+    // An older CSR write still in MEM/WB may change mstatus/mie/mtvec/mepc:
+    // traps and MRET wait for it (bug T3). At most 2 cycles.
+    wire sys_block = csr_en_MEM | csr_en_WB;
 
-    // trap cause:
-    //   bit[31]=1 → interrupt; cause=7 (machine timer interrupt)
-    //   bit[31]=0 → exception; cause=11 (ecall from M-mode)
-    wire [31:0] trap_cause_wire = timer_irq ? 32'h80000007 : 32'h0000000B;
+    wire ecall_X   = ecall_en_EX & valid_EX;
+    wire mret_X    = mret_en_EX  & valid_EX;
+    wire exc_EX    = ecall_X | ebreak_EX | illegal_EX;
 
-    // trap epc = PC of the instruction in EX stage when exception fires
-    //            for interrupts, it is the next instruction's PC (pc_EX)
-    wire [31:0] trap_epc_wire  = pc_EX;
+    wire irq_any   = |irq_pending;
+    wire irq_take  = irq_any & mstatus_mie & valid_EX & ~mret_X & ~sys_block & ~mem_stall;
 
-    // MRET: the MRET instruction is in WB stage when mret_en_WB is asserted
-    assign mret_flush = mret_en_WB & ~mem_stall;
+    assign trap_flush = (irq_take | (exc_EX & ~sys_block)) & ~mem_stall;
+    assign mret_flush = mret_X & ~sys_block & ~mem_stall & ~irq_take;
+    assign sys_wait   = (exc_EX | mret_X) & sys_block;
+    assign kill_EX    = trap_flush | sys_wait;
+
+    // Interrupt priority: MEI > MSI > MTI (privileged spec)
+    wire [3:0] irq_code = irq_pending[11] ? 4'd11 :
+                          irq_pending[3]  ? 4'd3  : 4'd7;
+    wire [3:0] exc_code = illegal_EX ? 4'd2  :
+                          ebreak_EX  ? 4'd3  : 4'd11;     // 11 = ECALL from M-mode
+
+    wire [31:0] trap_cause_wire = irq_take ? {1'b1, 27'b0, irq_code} : {28'b0, exc_code};
+    wire [31:0] trap_epc_wire   = pc_EX;
+    wire [31:0] trap_val_wire   = 32'b0;
+    wire        ebreak_now      = ebreak_EX & ~irq_take;
+    wire [31:0] trap_val_final  = ebreak_now ? pc_EX : trap_val_wire;   // mtval = PC for EBREAK
+
+    // mtvec MODE 1 (vectored): interrupts go to BASE + 4*cause
+    wire [31:0] mtvec_base = {mtvec_out_wire[31:2], 2'b00};
+    assign trap_pc = (irq_take && mtvec_out_wire[0]) ? (mtvec_base + {26'b0, irq_code, 2'b00})
+                                                      : mtvec_base;
 
     csr_file csr(
         .clk(clk),
         .rst(reset),
-        // CSR READ port (ID stage — combinational)
-        .csr_raddr(csr_addr_ID),     // address comes from instruction_ID[31:20]
-        .csr_rdata(csr_rdata_ID),    // old CSR value feeds ID→EX pipeline
-        // CSR WRITE port (WB stage — registered)
+        .csr_raddr(csr_addr_ID),
+        .csr_rdata(csr_rdata_ID),
         .csr_waddr(csr_addr_WB),
         .csr_wdata(csr_wdata_WB),
         .csr_en(csr_en_WB),
-        // Trap injection
         .trap_en(trap_flush),
         .trap_epc(trap_epc_wire),
         .trap_cause(trap_cause_wire),
-        // MRET
+        .trap_val(trap_val_final),
         .mret_en(mret_flush),
-        .mepc_out(mepc_out_wire),
-        .mtvec_out(mtvec_out_wire),
-        // Interrupt outputs
-        .timer_irq(timer_irq),
+        .instret_inc(valid_WB & ~mem_stall),
+        .irq_msip(irq_msip),
+        .irq_mtip(irq_mtip),
+        .irq_meip(irq_meip),
         .mstatus_mie(mstatus_mie),
-        .mie_mtie(mie_mtie),
-        // External IRQ
-        .ext_irq(ext_irq)
+        .irq_pending(irq_pending),
+        .mtvec_out(mtvec_out_wire),
+        .mepc_out(mepc_out_wire)
     );
 
 endmodule

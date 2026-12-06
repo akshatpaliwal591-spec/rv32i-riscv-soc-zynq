@@ -3,6 +3,7 @@
 *.vvp
 simv
 simv_axi
+simv_soc
 simv_test
 
 # Vivado / Vitis generated files (recreate with fpga/vivado/run_all.bat)

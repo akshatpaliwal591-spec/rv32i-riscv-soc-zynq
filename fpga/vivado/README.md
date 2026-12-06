@@ -35,7 +35,7 @@ Logs go to `fpga/build/logs/`.
 | `baud` | `115200` | UART baud rate |
 | `jobs` | `4` | Parallel Vivado jobs |
 | `gpio_in` | `0x5A` | Constant driven on `gpio_in`. `programs/selftest` expects `0x5A`. |
-| `ila` | `1` | Add a System ILA probing `uart_tx`, `gpio_out` and `done_irq` |
+| `ila` | `1` | Add a System ILA probing `uart_tx`, `gpio_out`, `done_irq`, `pwm_out` and `spi_sck` |
 | `impl` | `1` | `0` = only create the block design, then open it in the GUI |
 
 Examples:

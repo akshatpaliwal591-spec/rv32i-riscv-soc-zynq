@@ -70,6 +70,16 @@ foreach busif {aclk aresetn} {
         puts "WARNING: interface '$busif' was not inferred"
     }
 }
+# Phase 7: keep the SPI / I2C pins as plain ports. Vivado may infer IIC or
+# SPI bus interfaces from the *_scl_i/_o/_t names; plain ports are simpler
+# to loop back or tie off in the block design.
+foreach busif [ipx::get_bus_interfaces -of_objects $core] {
+    set vlnv [get_property ABSTRACTION_TYPE_VLNV $busif]
+    if {[string match "*iic*" $vlnv] || [string match "*spi*" $vlnv]} {
+        puts "INFO: removing inferred interface [get_property NAME $busif] ($vlnv)"
+        ipx::remove_bus_interface [get_property NAME $busif] $core
+    }
+}
 ipx::associate_bus_interfaces -busif S_AXI -clock aclk $core
 ipx::associate_bus_interfaces -clock aclk -reset aresetn $core
 

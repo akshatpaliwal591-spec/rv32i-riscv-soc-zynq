@@ -44,10 +44,17 @@ set RTL_FILES {
     instruction_fetch_unit.v
     INSTRUCTION_MEMORY.v
     axi_lite_master.v
-    axi_lite_interconnect.v
+    axil_regif.v
+    axi_lite_xbar.v
     axi_lite_sram.v
-    uart_tx.v
+    uart.v
     gpio.v
+    timer.v
+    pwm.v
+    spi_master.v
+    i2c_master.v
+    clint.v
+    plic.v
     mailbox.v
 }
 

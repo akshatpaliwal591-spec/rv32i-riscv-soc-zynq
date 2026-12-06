@@ -16,10 +16,13 @@ SUPPORTED:
     B : beq bne blt bge bltu bgeu
     U : lui auipc        J : jal
     CSR: csrrw csrrs csrrc csrrwi csrrsi csrrci (CSR by number or name)
-    SYS: ecall ebreak mret
-    Pseudo: nop, li rd,imm (12-bit or lui+addi), mv, j label, jr rs,
-            ret, beqz/bnez rs,label, csrr rd,csr, csrw csr,rs
-    Directives: .word value, labels "name:", comments "#" or "//"
+    SYS: ecall ebreak mret wfi fence
+    Pseudo: nop, li rd,imm (12-bit or lui+addi), la rd,label, mv, not, neg,
+            j label, jr rs, call label, ret, beqz/bnez/bltz/bgez/blez/bgtz,
+            bgt/ble/bgtu/bleu, seqz, snez, csrr rd,csr, csrw/csrs/csrc csr,rs,
+            csrwi/csrsi/csrci csr,zimm
+    Directives: .word value, .equ NAME, value (constants usable anywhere a
+            number is), labels "name:", comments "#" or "//"
     Registers: x0-x31 or ABI names (zero ra sp gp tp t0-t6 s0-s11 a0-a7 fp)
 """
 import re
@@ -30,9 +33,13 @@ ABI = {"zero": 0, "ra": 1, "sp": 2, "gp": 3, "tp": 4, "t0": 5, "t1": 6, "t2": 7,
        "a5": 15, "a6": 16, "a7": 17, "s2": 18, "s3": 19, "s4": 20, "s5": 21,
        "s6": 22, "s7": 23, "s8": 24, "s9": 25, "s10": 26, "s11": 27, "t3": 28,
        "t4": 29, "t5": 30, "t6": 31}
-CSRS = {"mstatus": 0x300, "mie": 0x304, "mtvec": 0x305, "mscratch": 0x340,
-        "mepc": 0x341, "mcause": 0x342, "mip": 0x344, "mtimecmp": 0x321,
-        "mcycle": 0xB00, "mcycleh": 0xB80, "mhartid": 0xF14}
+CSRS = {"mstatus": 0x300, "misa": 0x301, "mie": 0x304, "mtvec": 0x305,
+        "mscratch": 0x340, "mepc": 0x341, "mcause": 0x342, "mtval": 0x343,
+        "mip": 0x344, "mcycle": 0xB00, "mcycleh": 0xB80, "minstret": 0xB02,
+        "minstreth": 0xB82, "cycle": 0xC00, "cycleh": 0xC80, "instret": 0xC02,
+        "instreth": 0xC82, "mvendorid": 0xF11, "marchid": 0xF12,
+        "mimpid": 0xF13, "mhartid": 0xF14}
+CONSTS = {}                                # filled by .equ
 
 R_OPS = {"add": (0, 0x00), "sub": (0, 0x20), "sll": (1, 0x00), "slt": (2, 0x00),
          "sltu": (3, 0x00), "xor": (4, 0x00), "srl": (5, 0x00), "sra": (5, 0x20),
@@ -63,6 +70,11 @@ def num(t, labels=None, pc=None, rel=False):
     t = t.strip()
     if labels is not None and t in labels:
         return labels[t] - pc if rel else labels[t]
+    if t in CONSTS:
+        return CONSTS[t]
+    neg = t.startswith("-") and t[1:].strip() in CONSTS
+    if neg:
+        return -CONSTS[t[1:].strip()]
     try:
         return int(t, 0)
     except ValueError:
@@ -120,10 +132,12 @@ def mem_operand(t):
     m = re.fullmatch(r"\s*(-?\w*)\s*\(\s*(\w+)\s*\)\s*", t)
     if not m:
         raise AsmError(f"bad memory operand '{t}' (expected imm(reg))")
-    return (int(m.group(1), 0) if m.group(1) else 0), reg(m.group(2))
+    return (num(m.group(1)) if m.group(1) else 0), reg(m.group(2))
 
 
 def is_number(t):
+    if t.strip() in CONSTS:
+        return True
     try:
         int(t.strip(), 0)
         return True
@@ -155,7 +169,10 @@ def parse(src):
         parts = line.split(None, 1)
         mn = parts[0].lower()
         args = [a.strip() for a in parts[1].split(",")] if len(parts) > 1 else []
-        size = li_size(args) if mn == "li" else 1
+        if mn in (".equ", ".set"):
+            CONSTS[args[0]] = num(args[1])
+            continue
+        size = li_size(args) if mn == "li" else 2 if mn == "la" else 1
         items.append((ln, pc, mn, args))
         pc += 4 * size
     return items, labels
@@ -166,11 +183,11 @@ def assemble_one(mn, a, pc, L):
         return [enc_i(0, 0, 0, 0, 0x13)]
     if mn == ".word":
         return [num(a[0], L) & 0xFFFFFFFF]
-    if mn == "li":
+    if mn in ("li", "la"):
         v = num(a[1], L) & 0xFFFFFFFF
         sv = v - (1 << 32) if v & 0x80000000 else v
         rd = reg(a[0])
-        if is_number(a[1]) and -2048 <= sv <= 2047:
+        if mn == "li" and is_number(a[1]) and -2048 <= sv <= 2047:
             return [enc_i(sv, 0, 0, rd, 0x13)]
         lo = v & 0xFFF
         if lo & 0x800:
@@ -189,8 +206,31 @@ def assemble_one(mn, a, pc, L):
         return [enc_b(num(a[1], L, pc, True), 0, reg(a[0]), 0 if mn == "beqz" else 1)]
     if mn == "csrr":
         return [(csr_num(a[1]) << 20) | (0 << 15) | (2 << 12) | (reg(a[0]) << 7) | 0x73]
-    if mn == "csrw":
-        return [(csr_num(a[0]) << 20) | (reg(a[1]) << 15) | (1 << 12) | 0x73]
+    if mn in ("csrw", "csrs", "csrc"):
+        f3 = {"csrw": 1, "csrs": 2, "csrc": 3}[mn]
+        return [(csr_num(a[0]) << 20) | (reg(a[1]) << 15) | (f3 << 12) | 0x73]
+    if mn in ("csrwi", "csrsi", "csrci"):
+        f3 = {"csrwi": 5, "csrsi": 6, "csrci": 7}[mn]
+        z = num(a[1])
+        check_range(z, 5, signed=False, what="zimm")
+        return [(csr_num(a[0]) << 20) | (z << 15) | (f3 << 12) | 0x73]
+    if mn == "not":
+        return [enc_i(-1, reg(a[1]), 4, reg(a[0]), 0x13)]
+    if mn == "neg":
+        return [enc_r(0x20, reg(a[1]), 0, 0, reg(a[0]), 0x33)]
+    if mn == "seqz":
+        return [enc_i(1, reg(a[1]), 3, reg(a[0]), 0x13)]
+    if mn == "snez":
+        return [enc_r(0, reg(a[1]), 0, 3, reg(a[0]), 0x33)]
+    if mn == "call":
+        return [enc_j(num(a[0], L, pc, True), 1)]
+    if mn in ("bltz", "bgez"):
+        return [enc_b(num(a[1], L, pc, True), 0, reg(a[0]), 4 if mn == "bltz" else 5)]
+    if mn in ("bgtz", "blez"):            # bgtz rs -> blt x0,rs ; blez rs -> bge x0,rs
+        return [enc_b(num(a[1], L, pc, True), reg(a[0]), 0, 4 if mn == "bgtz" else 5)]
+    if mn in ("bgt", "ble", "bgtu", "bleu"):  # swap operands
+        f3 = {"bgt": 4, "ble": 5, "bgtu": 6, "bleu": 7}[mn]
+        return [enc_b(num(a[2], L, pc, True), reg(a[0]), reg(a[1]), f3)]
     if mn in R_OPS:
         f3, f7 = R_OPS[mn]
         return [enc_r(f7, reg(a[2]), reg(a[1]), f3, reg(a[0]), 0x33)]
@@ -234,6 +274,10 @@ def assemble_one(mn, a, pc, L):
         return [0x00100073]
     if mn == "mret":
         return [0x30200073]
+    if mn == "wfi":
+        return [0x10500073]
+    if mn == "fence":
+        return [0x0FF0000F]
     raise AsmError(f"unknown instruction '{mn}'")
 
 

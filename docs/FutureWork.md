@@ -4,6 +4,20 @@ This document outlines realistic improvements to the processor, organized by eff
 
 > **Status update (Phase 6):** JALR, AUIPC, BLTU/BGEU and sub-word loads/stores (`mem_wstrb`) are now implemented in `top_riscv.v` / `control_unit.v`, so items 1.1-1.4 below are done. Phase 6 also fixed shift/compare/branch bugs in `alu.v` and CSR hazards (see `phase6_changes/CHANGELOG.md`) and made the SoC an FPGA IP core (`riscv_soc_axi.v`). Next FPGA-related items: expose the CPU bus as an `M_AXI` master port, move IMEM to block RAM, and map IMEM into the data space so `.rodata` works.
 
+> **Status update (Phase 7):** these items are done:
+> - Interrupts: CLINT (MSI/MTI) and PLIC (MEI), with a precise trap path decided in EX.
+> - EBREAK, WFI and illegal-instruction traps.
+> - UART RX with FIFOs, GPIO edge IRQs, timer, PWM, SPI and I2C.
+> - A parameterised AXI4-Lite crossbar and a 16 KB SRAM.
+>
+> All of it is verified by `run_soc_tests.bat`; see `phase7_changes/CHANGELOG.md`. Next, from the SoC roadmap:
+> - Real code: GCC toolchain, UART bootloader, FreeRTOS port, and Zephyr as a stretch goal.
+> - ISA: RV32M, then RV32C, then a custom instruction with benchmarks.
+> - Verification: riscv-tests and riscv-arch-test, cocotb, riscv-formal.
+> - Numbers: CoreMark/MHz, Fmax and LUT/FF counts measured on the board.
+>
+> Still open from Phase 7: misaligned-access and bus-error traps, and illegal-CSR traps.
+
 ---
 
 ## Priority 1 — Complete the Existing ISA (Near-Term)

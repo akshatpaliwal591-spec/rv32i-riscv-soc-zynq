@@ -1,12 +1,13 @@
-# RV32I 5-Stage Pipelined RISC-V Processor
+# RV32I 5-Stage Pipelined RISC-V SoC
 
-[![Simulation](https://img.shields.io/badge/simulation-core%2021%2F21%20%7C%20AXI%20IP%2017%2F17-brightgreen)]()
-[![ISA](https://img.shields.io/badge/ISA-RV32I%20%2B%20Zicsr-blue)]()
+[![Simulation](https://img.shields.io/badge/simulation-core%2021%2F21%20%7C%20AXI%20IP%2017%2F17%20%7C%20SoC%206%2F6-brightgreen)]()
+[![ISA](https://img.shields.io/badge/ISA-RV32I%20%2B%20Zicsr%20%2B%20M--mode%20traps-blue)]()
 [![Simulator](https://img.shields.io/badge/simulator-Icarus%20Verilog-lightgrey)]()
 
-A fully functional, self-verified, 5-stage pipelined RISC-V processor implementing the RV32I base integer instruction set and the Zicsr extension, integrated into a memory-mapped SoC with AXI-Lite peripherals.
+A 5-stage pipelined RISC-V processor (RV32I + Zicsr, machine mode). It is built into a small SoC with a parameterised AXI4-Lite crossbar, standard CLINT and PLIC interrupt controllers, and self-written peripherals: UART, GPIO, timer, PWM, SPI and I2C. The SoC is also packaged as an FPGA IP core (`riscv_soc_axi`) for the Zynq UltraScale+.
 
-**Phase 6:** the SoC is packaged-ready as an FPGA IP core (`riscv_soc_axi`) with an AXI4-Lite control port for the Zynq UltraScale+ PS. See [`phase6_changes/CHANGELOG.md`](phase6_changes/CHANGELOG.md) and the step-by-step board guide [`docs/RISCV_IP_Core_Zynq_UltraScalePlus_Guide.pdf`](docs/RISCV_IP_Core_Zynq_UltraScalePlus_Guide.pdf).
+- **Phase 6:** FPGA IP core and Vivado flow. See [`phase6_changes/CHANGELOG.md`](phase6_changes/CHANGELOG.md) and the board guide [`docs/RISCV_IP_Core_Zynq_UltraScalePlus_Guide.pdf`](docs/RISCV_IP_Core_Zynq_UltraScalePlus_Guide.pdf).
+- **Phase 7:** interrupts, peripherals and a precise trap path. See [`phase7_changes/CHANGELOG.md`](phase7_changes/CHANGELOG.md) and [`phase7_changes/DESIGN.md`](phase7_changes/DESIGN.md).
 
 ---
 
@@ -14,202 +15,165 @@ A fully functional, self-verified, 5-stage pipelined RISC-V processor implementi
 
 | Category | Detail |
 |----------|--------|
-| **ISA** | RV32I (base) + Zicsr (CSR read/write extension) |
-| **Pipeline Depth** | 5 stages: IF → ID → EX → MEM → WB |
-| **Hazard Handling** | Full EX→EX and MEM→EX data forwarding; load-use stall (1 cycle); branch flush (2 cycles) |
-| **Register File** | 32 × 32-bit general-purpose registers; x0 hardwired to 0; internal WB→ID bypass |
-| **CSR Register File** | 11 M-mode CSRs (mstatus, mie, mtvec, mscratch, mepc, mcause, mip, mcycle, mcycleh, mhartid, mtimecmp) |
-| **Trap Handling** | ECALL exception; Machine timer interrupt; pipeline-flush trap FSM; MRET return |
-| **Memory Bus** | AXI-Lite 4 (32-bit address and data) |
-| **Peripherals** | 1 KB SRAM data memory, UART TX (8N1, `UART_CLKS_PER_BIT` parameter), 8-bit GPIO (output + input), TOHOST mailbox; unmapped addresses answered by a DECERR default slave |
-| **Instruction Memory** | Separate 4 KB word-wide LUTRAM, preloaded from `instruction.hex` (one 32-bit word per line) and writable at run time over AXI |
-| **Verification** | Core testbench 21/21; AXI IP testbench 17/17 running a 12-test self-checking RV32I program (`programs/selftest`) |
-| **FPGA IP** | `riscv_soc_axi.v`: AXI4-Lite slave (load/run/status), `done_irq`, single clock `aclk`, active-low `aresetn` |
-| **Simulator** | Icarus Verilog (`iverilog` / `vvp`) |
+| **ISA** | RV32I + Zicsr, machine mode. ECALL, EBREAK, MRET, WFI (NOP), FENCE (NOP). Unknown encodings raise an illegal-instruction exception. |
+| **Pipeline** | IF → ID → EX → MEM → WB. MEM→EX and WB→EX forwarding (including CSR results), 1-cycle load-use stall, branches resolved in EX (2-cycle penalty). |
+| **Traps** | Precise. Exceptions, interrupts and MRET are all decided in EX. The EX instruction is killed, `mepc` is its PC, and older instructions retire. Interrupt priority is MEI > MSI > MTI. `mtvec` supports direct and vectored mode. |
+| **CSRs** | mstatus, misa, mie, mip, mtvec, mscratch, mepc, mcause, mtval, mcycle(h), minstret(h), cycle/instret shadows, mvendorid/marchid/mimpid/mhartid |
+| **Interrupts** | CLINT: `msip`, 64-bit `mtime`/`mtimecmp`. PLIC: 6 sources, 3-bit priorities, threshold, claim/complete. Standard SiFive/RISC-V layout, as FreeRTOS and Zephyr expect. |
+| **Bus** | AXI4-Lite. `axi_lite_xbar` is a 1-master / N-slave crossbar with a base and mask per slave. A DECERR default slave reads 0xDEADBEEF. |
+| **Peripherals** | 16 KB SRAM (block RAM). UART TX+RX with 16-byte FIFOs. 8-bit GPIO with edge IRQs. 32-bit timer with prescaler and auto-reload. 4-channel PWM. SPI master (modes 0–3). I2C master (open drain, clock stretching). TOHOST mailbox. |
+| **Instruction memory** | 4 KB, loadable at run time over AXI (Zynq PS) or from a hex file |
+| **Verification** | Core testbench 21/21. AXI IP testbench 17/17. SoC testbench: 6 self-checking programs, including an interrupt stress test that is mutation-checked against the old trap bugs. |
+| **FPGA IP** | `riscv_soc_axi.v`: AXI4-Lite control slave (load/run/status), `done_irq`, single clock `aclk`, active-low `aresetn` |
 
 ---
 
-## Supported RV32I Instructions
+## SoC address map
 
-### R-Type (Register–Register)
-| Mnemonic | Operation |
-|----------|-----------|
-| ADD | rd = rs1 + rs2 |
-| SUB | rd = rs1 − rs2 |
-| SLL | rd = rs1 << rs2[4:0] |
-| SLT | rd = (rs1 < rs2) ? 1 : 0 (signed) |
-| SLTU | rd = (rs1 < rs2) ? 1 : 0 (unsigned) |
-| XOR | rd = rs1 ^ rs2 |
-| SRL | rd = rs1 >> rs2[4:0] (logical) |
-| SRA | rd = rs1 >>> rs2[4:0] (arithmetic) |
-| OR | rd = rs1 \| rs2 |
-| AND | rd = rs1 & rs2 |
+| Base | Size | Slave | Interrupt |
+|------|------|-------|-----------|
+| `0x0000_0000` | 64 KB window (16 KB RAM) | SRAM | – |
+| `0x0001_0000` | 64 KB | UART | PLIC 1 |
+| `0x0002_0000` | 64 KB | GPIO | PLIC 2 |
+| `0x0003_0000` | 64 KB | Mailbox (TOHOST) | – |
+| `0x0004_0000` | 64 KB | Timer | PLIC 3 |
+| `0x0005_0000` | 64 KB | PWM | – |
+| `0x0006_0000` | 64 KB | SPI master | PLIC 4 |
+| `0x0007_0000` | 64 KB | I2C master | PLIC 5 |
+| `0x0200_0000` | 64 KB | CLINT | mip.MSIP / mip.MTIP |
+| `0x0C00_0000` | 64 MB | PLIC | mip.MEIP |
+| (pin) | | `ext_irq` | PLIC 6 |
+| anything else | | default slave: DECERR, reads `0xDEADBEEF` | |
 
-### I-Type (Immediate ALU)
-| Mnemonic | Operation |
-|----------|-----------|
-| ADDI | rd = rs1 + imm |
-| SLLI | rd = rs1 << imm[4:0] |
-| SLTI | rd = (rs1 < imm) ? 1 : 0 (signed) |
-| SLTIU | rd = (rs1 < imm) ? 1 : 0 (unsigned) |
-| XORI | rd = rs1 ^ imm |
-| SRLI | rd = rs1 >> imm[4:0] (logical) |
-| SRAI | rd = rs1 >>> imm[4:0] (arithmetic) |
-| ORI | rd = rs1 \| imm |
-| ANDI | rd = rs1 & imm |
+## Peripheral registers (byte offsets)
 
-### Load / Store
-| Mnemonic | Operation |
-|----------|-----------|
-| LW | rd = mem[rs1 + imm] (32-bit word; address sent via AXI) |
-| SW | mem[rs1 + imm] = rs2 (32-bit word; address sent via AXI) |
+**UART** (`uart.v`)
+| Off | Name | Description |
+|-----|------|-------------|
+| 0x00 | DATA | W: push to TX FIFO. R: pop RX FIFO; `[7:0]` byte, `[31]` = 1 if the FIFO was empty |
+| 0x04 | STATUS | `[0]` TX_BUSY `[1]` TX_FULL `[2]` RX_VALID `[3]` RX_FULL `[4]` RX_OVERRUN (W1C) `[5]` FRAME_ERR (W1C) |
+| 0x08 | IE | `[0]` RX_VALID irq, `[1]` TX_EMPTY irq |
+| 0x0C | BAUD | clocks per bit (reset = `UART_CLKS_PER_BIT`) |
 
-> **Note:** Only 32-bit word-aligned LW/SW are fully exercised. The opcode decoder accepts the full load/store opcode group (`0000011` / `0100011`), but `funct3` sub-field decoding (LB, LH, LBU, LHU, SB, SH) is not implemented in the AXI master's byte-enable logic (`wstrb` is always `4'b1111`).
+**GPIO** (`gpio.v`): 0x00 OUT, 0x04 IN, 0x08 IRQ_EN, 0x0C IRQ_PEND (W1C), 0x10 IRQ_EDGE (0 = rising, 1 = falling)
 
-### Branch
-| Mnemonic | Operation |
-|----------|-----------|
-| BEQ | if (rs1 == rs2) PC += imm |
-| BNE | if (rs1 != rs2) PC += imm |
-| BLT | if (rs1 < rs2) PC += imm (signed) |
-| BGE | if (rs1 >= rs2) PC += imm (signed) |
+**Timer** (`timer.v`): 0x00 CTRL (`[0]` EN `[1]` AUTO_RELOAD `[2]` IE), 0x04 LOAD, 0x08 COUNT, 0x0C PRESCALE, 0x10 STATUS (`[0]` EXPIRED, W1C). It counts down. Period = (LOAD+1) × (PRESCALE+1) clocks.
 
-### Upper Immediate
-| Mnemonic | Operation |
-|----------|-----------|
-| LUI | rd = imm << 12 |
+**PWM** (`pwm.v`): 0x00 CTRL (`[3:0]` enable), 0x04 PERIOD, 0x08 PRESCALE, 0x0C CNT (read only), 0x10–0x1C DUTY0–3. `out = cnt < DUTY`. New values take effect at the next period.
 
-### Jump
-| Mnemonic | Operation |
-|----------|-----------|
-| JAL | rd = PC + 4; PC = PC + imm |
+**SPI** (`spi_master.v`): 0x00 DATA (a write starts an 8-bit transfer; a read returns the received byte), 0x04 STATUS (`[0]` BUSY `[1]` DONE W1C), 0x08 CTRL (`[0]` CPOL `[1]` CPHA `[2]` IE), 0x0C CLKDIV (half period = CLKDIV+1 clocks, minimum 2), 0x10 CS (`cs_n` pin)
 
-### Zicsr — CSR Instructions
-| Mnemonic | Operation |
-|----------|-----------|
-| CSRRW | rd = CSR; CSR = rs1 |
-| CSRRS | rd = CSR; CSR \|= rs1 |
-| CSRRC | rd = CSR; CSR &= ~rs1 |
-| CSRRWI | rd = CSR; CSR = zimm (5-bit unsigned) |
-| CSRRSI | rd = CSR; CSR \|= zimm |
-| CSRRCI | rd = CSR; CSR &= ~zimm |
+**I2C** (`i2c_master.v`):
+- 0x00 CLKDIV: quarter period = CLKDIV+1 clocks.
+- 0x04 TXDATA.
+- 0x08 CMD: `[0]` START `[1]` STOP `[2]` WRITE `[3]` READ `[4]` NACK.
+- 0x0C RXDATA.
+- 0x10 STATUS: `[0]` BUSY `[1]` RX_NACK `[2]` DONE (W1C).
+- 0x14 CTRL: `[0]` IE.
 
-### Privileged
-| Mnemonic | Operation |
-|----------|-----------|
-| ECALL | Trigger M-mode exception (cause = 11) |
-| MRET | Return from trap handler; restore MIE from MPIE; PC = mepc |
+**CLINT** (`clint.v`): 0x0000 msip, 0x4000/0x4004 mtimecmp lo/hi (reset all ones), 0xBFF8/0xBFFC mtime lo/hi
+
+**PLIC** (`plic.v`): 0x000000 + 4·id priority, 0x001000 pending, 0x002000 enable, 0x200000 threshold, 0x200004 claim/complete
+
+**Mailbox** (`mailbox.v`): 0x00 TOHOST. Writing 1 means PASS; writing (N<<1)|1 means test N failed.
 
 ---
 
-## Pipeline Stages
+## Supported instructions
 
-```
-Cycle →    1     2     3     4     5     6     7
-           IF    ID    EX   MEM    WB
-                 IF    ID    EX   MEM    WB
-                       IF    ID    EX   MEM    WB
-```
+| Group | Instructions |
+|-------|--------------|
+| R-type | ADD SUB SLL SLT SLTU XOR SRL SRA OR AND |
+| I-type | ADDI SLTI SLTIU XORI ORI ANDI SLLI SRLI SRAI |
+| Loads / stores | LB LH LW LBU LHU, SB SH SW (AXI `wstrb` byte enables) |
+| Branches / jumps | BEQ BNE BLT BGE BLTU BGEU, JAL, JALR |
+| Upper immediate | LUI, AUIPC |
+| Zicsr | CSRRW CSRRS CSRRC CSRRWI CSRRSI CSRRCI |
+| System | ECALL (cause 11), EBREAK (cause 3, `mtval` = PC), MRET, WFI (NOP), FENCE / FENCE.I (NOP) |
+| Illegal | Unknown opcodes, reserved funct3/funct7, and MUL/DIV (M is not implemented yet) trap with cause 2 |
 
-| Stage | Module(s) | Key Operations |
+Misaligned accesses and accesses to unimplemented CSRs do not trap yet. Unimplemented CSRs read as 0.
+
+---
+
+## Pipeline
+
+| Stage | Module(s) | Key operations |
 |-------|-----------|----------------|
-| **IF** | `instruction_fetch_unit`, `instruction_memory` | PC advance / branch redirect; fetch 32-bit instruction |
-| **ID** | `control_unit`, `register_file`, `imm_gen`, `csr_file` | Decode; register read; immediate generation; CSR read |
-| **EX** | `alu`, `forwarding_unit`, `hazard_detection` | ALU execute; branch resolve; CSR write value compute |
-| **MEM** | `axi_lite_master` (external) | Memory load/store via AXI-Lite |
-| **WB** | `register_file`, `csr_file` | Write result back to register file and/or CSR file |
+| **IF** | `instruction_fetch_unit`, `instruction_memory` | PC advance / redirect (trap > MRET > branch), fetch |
+| **ID** | `control_unit`, `register_file`, `imm_gen`, `csr_file` | Decode (incl. illegal detection), register and CSR read |
+| **EX** | `alu`, `forwarding_unit`, `hazard_detection`, trap logic | ALU, branch resolve, CSR write value, **trap / interrupt / MRET decision** |
+| **MEM** | `axi_lite_master` | AXI-Lite load/store (stalls the pipeline until the response arrives) |
+| **WB** | `register_file`, `csr_file` | Register and CSR write-back, `minstret` count |
 
 ---
 
-## Directory Structure
+## Directory structure
 
 ```
 Proccesor/
-├── alu.v                      # 32-bit ALU (all RV32I arithmetic/logic/compare)
-├── control_unit.v             # Main decoder: opcode → all control signals
-├── csr_file.v                 # M-mode CSR register file (Zicsr + trap support)
-├── forwarding_unit.v          # EX/MEM→EX data forwarding logic
-├── gpio.v                     # 8-bit GPIO peripheral (AXI-Lite slave)
-├── hazard_detection.v         # Load-use stall and branch flush logic
-├── imm_gen.v                  # Sign-extending immediate generator (all 5 types)
-├── INSTRUCTION_MEMORY.v       # 4 KB loadable instruction memory (Phase 6)
-├── mailbox.v                  # TOHOST mailbox slave at 0x0003_0000 (Phase 6)
-├── riscv_soc_axi.v            # IP-core top: AXI4-Lite wrapper for Zynq (Phase 6)
-├── instruction_fetch_unit.v   # Program counter register with stall/branch control
-├── pipeline_regs.v            # All 4 pipeline registers (IF/ID, ID/EX, EX/MEM, MEM/WB)
-├── register_file.v            # 32×32 integer register file with WB→ID bypass
-├── top_riscv.v                # CPU core top: datapath + control interconnect + trap FSM
-├── top_soc.v                  # SoC top: CPU + AXI master + interconnect + peripherals
-├── axi_lite_master.v          # CPU→AXI bridge (6-state FSM)
-├── axi_lite_interconnect.v    # 1-master / 3-slave AXI-Lite address decoder
-├── axi_lite_sram.v            # 1 KB data SRAM (AXI-Lite slave)
-├── uart_tx.v                  # UART 8N1 transmitter (AXI-Lite slave, param baud)
-├── instruction.hex            # Hand-assembled test program (byte-per-line hex)
-├── compile_and_run.bat        # One-click Icarus Verilog compile + simulate script
-├── testbench/
-│   ├── tb_top.sv              # Core self-checking testbench (21 checks)
-│   └── tb_axi_wrapper.sv      # IP testbench: plays the Zynq PS over AXI (17 checks)
-├── run_axi_wrapper_tb.bat     # Build + run the IP testbench (Phase 6)
-├── fpga/vitis/                # Vitis bare-metal test app for the Cortex-A53 (Phase 6)
-├── programs/                  # GCC cross-compile workspace (optional C programs)
-├── tools/                     # rvasm.py (mini assembler), hex2header.py, hex_convert.py, bytes2words.py
-├── phase2_changes/            # Phase 2 change log
-├── phase3_changes/            # Phase 3 change log
-├── phase4_changes/            # Phase 4 change log
-├── phase5_changes/            # Phase 5 change log + walkthrough
-│   ├── CHANGELOG.md
-│   └── walkthrough.md
-├── docs/                      # Engineering documentation (this folder)
-├── processor_sim.vcd          # Last simulation waveform (GTKWave compatible)
-└── data_memory.v              # Legacy data memory (superseded by axi_lite_sram.v)
+├── top_riscv.v                # CPU core: datapath, hazards, precise trap logic
+├── alu.v  control_unit.v  imm_gen.v  register_file.v  csr_file.v
+├── forwarding_unit.v  hazard_detection.v  pipeline_regs.v
+├── instruction_fetch_unit.v  INSTRUCTION_MEMORY.v
+├── top_soc.v                  # SoC: CPU + AXI master + crossbar + peripherals
+├── axi_lite_master.v          # CPU -> AXI4-Lite bridge
+├── axi_lite_xbar.v            # 1-to-N AXI4-Lite crossbar (Phase 7)
+├── axil_regif.v               # AXI4-Lite -> register strobes helper (Phase 7)
+├── axi_lite_sram.v            # 16 KB SRAM
+├── uart.v  gpio.v  timer.v  pwm.v  spi_master.v  i2c_master.v  mailbox.v
+├── clint.v  plic.v            # interrupt controllers (Phase 7)
+├── riscv_soc_axi.v            # IP-core top for the Zynq PS (Phase 6/7)
+├── instruction.hex            # program for tb_top (from programs/phase5_test)
+├── compile_and_run.bat        # core regression        (tb_top, 21 checks)
+├── run_axi_wrapper_tb.bat     # IP regression          (tb_axi_wrapper, 17 checks)
+├── run_soc_tests.bat          # SoC regression         (tb_soc, 6 programs)
+├── testbench/                 # tb_top.sv, tb_axi_wrapper.sv, tb_soc.sv (+ I2C slave model)
+├── programs/                  # phase5_test, selftest, phase7/*.S (+ .hex)
+├── tools/                     # rvasm.py (mini assembler), hex2header.py, ...
+├── fpga/vivado/               # synth check, IP packaging, block design (Tcl)
+├── fpga/vitis/                # bare-metal Cortex-A53 test app
+├── docs/                      # guides and engineering notes
+└── phase2_changes/ … phase7_changes/   # per-phase change logs and backups
 ```
 
 ---
 
-## Build Instructions
+## Running the simulations
 
-### Prerequisites
-
-- [Icarus Verilog](http://iverilog.icarus.com/) ≥ 11.0 (must be on `PATH`)
-- [GTKWave](http://gtkwave.sourceforge.net/) (optional, for waveform viewing)
-
-### Windows (one command)
+Prerequisites: [Icarus Verilog](http://iverilog.icarus.com/) and Python 3 on `PATH`. [GTKWave](http://gtkwave.sourceforge.net/) is optional.
 
 ```bat
-cd c:\Users\paliw\Desktop\RiscV\Proccesor
-compile_and_run.bat
+compile_and_run.bat        :: core: phase-5 program, 21 checks
+run_axi_wrapper_tb.bat     :: IP wrapper: load over AXI, selftest, 17 checks
+run_soc_tests.bat          :: SoC: interrupts + every peripheral, 6 programs
 ```
 
-### Manual (cross-platform)
+`run_soc_tests.bat` assembles every program in `programs/phase7/` and runs each one on `testbench/tb_soc.sv`:
 
-```bash
-# Step 1 – Compile
-iverilog -gsystem-verilog -s tb_top -o simv \
-    testbench/tb_top.sv \
-    alu.v control_unit.v pipeline_regs.v forwarding_unit.v \
-    hazard_detection.v register_file.v csr_file.v imm_gen.v \
-    instruction_fetch_unit.v INSTRUCTION_MEMORY.v \
-    axi_lite_master.v axi_lite_interconnect.v axi_lite_sram.v \
-    uart_tx.v gpio.v mailbox.v top_riscv.v top_soc.v
+| Program | What it checks |
+|---------|----------------|
+| `irq_test.S` | ECALL/EBREAK/illegal causes and `mepc`/`mtval`; a CSR write right before a trap; MRET wrong path; MSI masking via `mie`/`mstatus`; vectored `mtvec`; MTI; **about 150 timer interrupts on a load/store/branch loop with a checksum that must match the interrupt-free run**; WFI; counters |
+| `plic_test.S` | Timer, UART RX, GPIO rising/falling edge, ext_irq through the PLIC; priority order; threshold; enable mask; auto-reload; claim of 0 |
+| `uart_test.S` | TX→RX loopback, FIFO full, overrun (W1C), baud change, IRQ lines |
+| `spi_test.S` | All four SPI modes in loopback, plus an independent wire-level monitor (`+spi`) |
+| `i2c_test.S` | Writes, repeated-start reads, ACK/NACK and clock stretching against an I2C slave model at 0x50 (`+i2c`) |
+| `pwm_timer_test.S` | Timer one-shot, prescaler and auto-reload. The testbench measures PWM duty 25/50/75/0 % (`+pwm`). |
 
-# Step 2 – Simulate
-vvp simv
+To run one program: `vvp simv_soc +prog=programs/phase7/irq_test.hex`
 
-# Step 3 – View waveform (optional)
-gtkwave processor_sim.vcd
-```
-
-### IP-core (AXI wrapper) simulation – Phase 6
+### Writing programs without GCC
 
 ```bat
-run_axi_wrapper_tb.bat
+python tools\rvasm.py my_test.S my_test.hex --listing
+python tools\hex2header.py my_test.hex fpga\vitis\program.h
 ```
 
-Assembles `programs/selftest/selftest.S`, then loads it over AXI exactly like the
-Zynq PS does, runs it, checks PASS / fail detection, and reloads a second program
-without re-synthesis.
+`rvasm.py` supports RV32I, Zicsr, `.equ` constants, and common pseudo-instructions (`li`, `la`, `call`, `ret`, `csrr`/`csrw`/`csrs`/`csrc`, `bgt`/`ble`, ...).
 
-### FPGA flow (Vivado, Phase 6)
+---
+
+## FPGA flow (Vivado)
 
 See [`fpga/vivado/README.md`](fpga/vivado/README.md). With Vivado on PATH:
 
@@ -217,79 +181,14 @@ See [`fpga/vivado/README.md`](fpga/vivado/README.md). With Vivado on PATH:
 fpga\vivado\run_all.bat board=zcu104 jobs=8
 ```
 
-This runs the synthesis check, packages the IP, and builds the Zynq UltraScale+ block design, bitstream and `fpga/build/riscv_zynq_<board>.xsa` for Vitis.
-
-### Writing test programs without GCC
-
-```bat
-python tools\rvasm.py my_test.S my_test.hex --listing
-python tools\hex2header.py my_test.hex fpga\vitis\program.h
-```
+This runs the synthesis check, packages the IP, and builds the Zynq UltraScale+ block design (with UART/SPI loopbacks inside the PL), the bitstream and `fpga/build/riscv_zynq_<board>.xsa` for Vitis.
 
 ---
 
-## Simulation Instructions
+## Roadmap
 
-The simulation automatically:
-1. Asserts reset for 3 clock cycles
-2. Loads `instruction.hex` into the instruction memory ROM
-3. Runs for 500 clock cycles (≈ 50 MHz equivalent in real time)
-4. Checks 21 assertions against the register file, CSR file, peripheral state and the Phase 6 mailbox
-5. Prints `PASS` / `FAIL` per test and a summary
-
----
-
-## Example Output
-
-```
-========================================
-  RISC-V Pipeline Self-Checking Testbench
-  Phase 3, 4 & 5 – Zicsr + SoC Integration
-========================================
-
-[INFO] Reset de-asserted. Running program...
-
---- Register File Check Results ---
-  [PASS] x1  = 5          (addi x1,x0,5)    : got 0x00000005
-  [PASS] x2  = 10         (addi x2,x0,10)   : got 0x0000000a
-  [PASS] x3  = 15         (add  x3,x1,x2)   : got 0x0000000f
-  [PASS] x4  = 5          (sub  x4,x2,x1)   : got 0x00000005
-  [PASS] x5  = 0          (addi x5,x0,0)    : got 0x00000000
-  [PASS] x6  = 15         (lw   x6,0(x5))   : got 0x0000000f
-  [PASS] x7  = 20         (add  x7,x6,x1)   : got 0x00000014
-  [PASS] x8  = -1         (addi x8,x0,-1)   : got 0xffffffff
-  [PASS] x9  = 4          (add  x9,x8,x1)   : got 0x00000004
-  [PASS] x10 = 0x10000    (lui  x10,0x10)   : got 0x00010000
-  [PASS] x11 = 0x20000    (lui  x11,0x20)   : got 0x00020000
-  [PASS] x12 = 0x00A5     (lw   x12,4(x11)) : got 0x000000a5
-
---- AXI Peripheral State Check Results ---
-  [PASS] UART TX_DATA     (sw   x3,0(x10))  : got 0x0000000f
-  [PASS] GPIO_OUT pin     (sw   x1,0(x11))  : got 0x00000005
-
---- CSR File Check Results (Phase 5) ---
-  [PASS] x21 = 0         (old mscratch before csrrw): got 0x00000000
-  [PASS] x22 = 0         (mhartid, hardwired)        : got 0x00000000
-  [PASS] mscratch = 0xAB (csrrw wrote 0xAB)          : got 0x000000ab
-  [PASS] mtvec = 0x100000 (csrrw set trap vector)    : got 0x00100000
-  [PASS] x24 = 42 (mcycle running)
-
-========================================
-  Results: 19 PASS, 0 FAIL
-  *** ALL TESTS PASSED – PIPELINE IS CORRECT ***
-========================================
-```
-
----
-
-## Future Improvements
-
-See [`docs/FutureWork.md`](docs/FutureWork.md) for a detailed prioritized roadmap. Key items:
-
-- **JALR** — indirect jumps (needed for compiled C function calls)
-- **Sub-word memory** — LB, LH, LBU, LHU, SB, SH with AXI `wstrb` byte-enables
-- **RV32M** — hardware multiply/divide (MUL, MULH, DIV, REM)
-- **Branch predictor** — reduce the 2-cycle branch penalty
-- **Instruction cache** — decouple from the ROM; support external program memory
-- **UART RX** — complete the UART to bidirectional serial
-- **GCC toolchain integration** — compile and run C programs directly on the SoC
+See [`docs/FutureWork.md`](docs/FutureWork.md). Next steps:
+- GCC toolchain, UART bootloader, FreeRTOS port (CLINT/PLIC are now standard), Zephyr as a stretch goal
+- RV32M, then RV32C, then a custom instruction with benchmarks
+- riscv-tests / riscv-arch-test compliance, cocotb, riscv-formal
+- CoreMark/MHz, Fmax and LUT/FF numbers measured on the board

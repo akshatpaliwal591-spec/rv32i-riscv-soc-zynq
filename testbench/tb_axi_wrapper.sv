@@ -35,6 +35,7 @@ module tb_axi_wrapper;
     wire [7:0]  gpio_out;
     reg  [7:0]  gpio_in;
     wire        done_irq;
+    wire        spi_mosi, scl_o_t, sda_o_t;      // Phase 7 pins (pulled-up I2C)
 
     riscv_soc_axi #(
         .UART_CLKS_PER_BIT(10)         // fast UART for simulation
@@ -45,7 +46,13 @@ module tb_axi_wrapper;
         .s_axi_bresp(bresp), .s_axi_bvalid(bvalid), .s_axi_bready(bready),
         .s_axi_araddr(araddr), .s_axi_arprot(3'b000), .s_axi_arvalid(arvalid), .s_axi_arready(arready),
         .s_axi_rdata(rdata), .s_axi_rresp(rresp), .s_axi_rvalid(rvalid), .s_axi_rready(rready),
-        .uart_tx(uart_tx), .gpio_out(gpio_out), .gpio_in(gpio_in), .done_irq(done_irq)
+        .uart_tx(uart_tx), .uart_rx(uart_tx),          // Phase 7: UART loopback
+        .gpio_out(gpio_out), .gpio_in(gpio_in),
+        .pwm_out(),
+        .spi_sck(), .spi_mosi(spi_mosi), .spi_miso(spi_mosi), .spi_cs_n(),
+        .i2c_scl_i(scl_o_t ? 1'b1 : 1'b0), .i2c_scl_o(), .i2c_scl_t(scl_o_t),
+        .i2c_sda_i(sda_o_t ? 1'b1 : 1'b0), .i2c_sda_o(), .i2c_sda_t(sda_o_t),
+        .done_irq(done_irq)
     );
 
     initial begin
