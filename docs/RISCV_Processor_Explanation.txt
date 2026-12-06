@@ -1,0 +1,2800 @@
+RISC-V Processor Explanation
+============================
+
+
+--- ARCHITECTURE.MD ---
+
+
+Architecture Reference — RV32I 5-Stage Pipelined RISC-V Processor
+
+1. Overall Architecture
+
+The design is split into two hierarchical layers:
+
+| Layer | Module | Responsibility |
+|-------|--------|---------------|
+| SoC | top_soc | Integrates CPU core, AXI-Lite bus fabric, and peripheral slaves |
+| CPU Core | top_riscv | Implements the 5-stage pipeline, forwarding, hazard control, CSR datapath, and trap FSM |
+
+---
+
+2. High-Level Block Diagram (ASCII)
+
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│                            top_soc                                       │
+│                                                                          │
+│  ┌────────────────────────────────────────────────────────────────────┐  │
+│  │                        top_riscv  (CPU Core)                       │  │
+│  │                                                                    │  │
+│  │  ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐  ┌──────┐               │  │
+│  │  │  IF  │→ │  ID  │→ │  EX  │→ │ MEM  │→ │  WB  │               │  │
+│  │  └──────┘  └──────┘  └──────┘  └──────┘  └──────┘               │  │
+│  │    │         │  │       │ │       │           │                    │  │
+│  │   IFU      CU  RF     ALU Fwd   AXI          RF/CSR              │  │
+│  │            IG  CSR    HAZ                                         │  │
+│  │                                                                    │  │
+│  │  ← ← ← ← ← Forwarding paths ← ← ← ← ← ← ← ←                    │  │
+│  │                    Trap FSM (flush + redirect)                     │  │
+│  └────────────────────────────┬───────────────────────────────────────┘  │
+│                               │  mem_addr / mem_wr_data / mem_sw / lb    │
+│                               ▼                                          │
+│                     ┌──────────────────┐                                 │
+│                     │  axi_lite_master │   (6-state FSM)                 │
+│                     └────────┬─────────┘                                 │
+│                              │  AXI-Lite bus                             │
+│                     ┌────────▼─────────────────────────────────────┐     │
+│                     │        axi_lite_interconnect                  │     │
+│                     │  addr[31:16] decode → slave select            │     │
+│                     └────┬──────────────┬──────────────┬────────────┘     │
+│                          │ 0x0000_xxxx  │ 0x0001_xxxx  │ 0x0002_xxxx     │
+│                     ┌────▼────┐   ┌────▼────┐   ┌─────▼────┐            │
+│                     │  SRAM   │   │  UART   │   │   GPIO   │            │
+│                     │  1 KB   │   │  TX 8N1 │   │  8-bit   │            │
+│                     └─────────┘   └────┬────┘   └────┬─────┘            │
+│                                        │              │                   │
+│                                    uart_tx_pin    gpio_out / gpio_in      │
+└─────────────────────────────────────────────────────────────────────────┘
+
+
+---
+
+3. Top-Level Module Descriptions
+
+top_soc
+File: [top_soc.v](../top_soc.v)
+
+The SoC integration shell. It instantiates:
+- top_riscv (CPU core)
+- axi_lite_master (CPU-to-AXI bridge)
+- axi_lite_interconnect (address decode and routing)
+- axi_lite_sram (data memory slave)
+- uart_tx (UART transmit-only slave)
+- gpio (8-bit GPIO slave)
+
+Ports:
+| Port | Direction | Width | Description |
+|------|-----------|-------|-------------|
+| clk | input | 1 | System clock |
+| reset | input | 1 | Synchronous active-high reset |
+| uart_tx_pin | output | 1 | Serial TX line |
+| gpio_out | output | 8 | GPIO output register |
+| gpio_in | input | 8 | GPIO input pins |
+| ext_irq | input | 1 | External interrupt (wired to 0 in testbench) |
+
+top_riscv
+File: [top_riscv.v](../top_riscv.v)
+
+The CPU pipeline core. Connects all pipeline stages and implements the control path, forwarding network, trap FSM, and CSR datapath.
+
+Ports:
+| Port | Direction | Width | Description |
+|------|-----------|-------|-------------|
+| clk | input | 1 | System clock |
+| reset | input | 1 | Synchronous active-high reset |
+| mem_addr | output | 32 | Memory address to AXI master |
+| mem_wr_data | output | 32 | Write data to AXI master |
+| mem_sw | output | 1 | Store enable |
+| mem_lb | output | 1 | Load enable (lb = load-bus) |
+| mem_rd_data | input | 32 | Read data from AXI master |
+| mem_stall | input | 1 | AXI backpressure stall |
+| ext_irq | input | 1 | External interrupt input |
+
+---
+
+4. Data Path
+
+Integer Data Path
+
+
+                          ┌────────────┐
+                          │ instr_mem  │◄── PC (from IFU)
+                          └────────────┘
+                                │ instruction[31:0]
+                         ┌──────▼──────┐
+                         │  IF/ID Reg  │
+                         └──────┬──────┘
+              ┌──────────────────┼──────────────────────┐
+              │                  │                       │
+         ┌────▼────┐       ┌─────▼─────┐          ┌────▼────┐
+         │  Ctrl   │       │  Reg File │          │ ImmGen  │
+         │  Unit   │       │  (32×32)  │          │         │
+         └────┬────┘       └─────┬─────┘          └────┬────┘
+              │           rs1,rs2│                      │ imm
+         ┌────▼────────────────────────────────────────▼────┐
+         │                  ID/EX Register                   │
+         └────────────────────────┬──────────────────────────┘
+                     ┌────────────┼────────────┐
+                     │            │            │
+              ┌──────▼──────┐  ┌──▼──┐  (fwd mux)
+              │     ALU     │  │     │  EX/MEM.alu_result
+              └──────┬──────┘  │     │  MEM/WB.write_data
+                     │         └─────┘
+              ┌──────▼────────────────┐
+              │      EX/MEM Reg       │
+              └──────┬────────────────┘
+                     │ alu_result → mem_addr
+                     │ read_data2 → mem_wr_data
+                     │                  ▲
+                     │              AXI Master
+              ┌──────▼────────────────┐
+              │      MEM/WB Reg       │
+              └──────┬────────────────┘
+                     │
+              ┌──────▼──────────────────────────┐
+              │  WB mux: mem_data / csr_rdata /  │
+              │           alu_result             │
+              └──────┬──────────────────────────┘
+                     │ write_data_WB → Reg File[rd]
+
+
+CSR Data Path (Phase 5)
+
+
+ID stage:  csr_addr_ID = instr_ID[31:20]
+           csr_rdata_ID ← csr_file (combinational read port)
+
+EX stage:  csr_src_EX   = csr_use_imm ? {27'b0, rs1_EX} : forwarded_rs1
+           csr_wdata_EX = WRITE → csr_src_EX
+                          SET   → csr_rdata_EX | csr_src_EX
+                          CLEAR → csr_rdata_EX & ~csr_src_EX
+
+WB stage:  csr_file write: CSR[csr_addr_WB] ← csr_wdata_WB   (synchronous)
+           Reg File write: rd              ← csr_rdata_WB    (old value)
+
+
+---
+
+5. Control Path
+
+The control_unit module is a pure combinational decoder. It inspects opcode, funct3, funct7, and (for SYSTEM instructions) csr_addr_field = instruction[31:20] to produce:
+
+| Signal | Width | Meaning |
+|--------|-------|---------|
+| alu_control | 6 | Selects ALU operation |
+| reg_write | 1 | Enable register file write |
+| mem_to_reg | 1 | MEM/WB mux: select memory data |
+| sw | 1 | Store word enable |
+| lb | 1 | Load (bus) enable |
+| lui_control | 1 | EX mux: bypass ALU, use imm directly |
+| jump | 1 | JAL: rd = PC+4; branch target = PC+imm |
+| beq_control | 1 | Branch if equal |
+| bneq_control | 1 | Branch if not equal |
+| blt_control | 1 | Branch if less than |
+| bgeq_control | 1 | Branch if greater or equal |
+| csr_en | 1 | CSR instruction active (Phase 5) |
+| csr_op | 2 | 01=WRITE, 10=SET, 11=CLEAR (Phase 5) |
+| csr_use_imm | 1 | Use zimm (rs1 field) instead of rs1 (Phase 5) |
+| mret_en | 1 | MRET instruction (Phase 5) |
+| ecall_en | 1 | ECALL instruction (Phase 5) |
+
+All control signals default to zero (NOP) and are driven in a single always @(*) block.
+
+---
+
+6. Pipeline Register Organization
+
+The design uses four pipeline registers, each implemented in [pipeline_regs.v](../pipeline_regs.v).
+
+IF/ID Register (if_id_reg)
+| Field | Width | Notes |
+|-------|-------|-------|
+| pc_out | 32 | Program counter of fetched instruction |
+| instr_out | 32 | Fetched instruction word |
+
+Control: flush zeroes both fields (branch taken, trap, MRET). stall holds the register.
+
+ID/EX Register (id_ex_reg)
+| Field | Width | Notes |
+|-------|-------|-------|
+| alu_control_out | 6 | ALU operation |
+| reg_write_out | 1 | |
+| mem_to_reg_out | 1 | |
+| lb_out | 1 | Load enable |
+| sw_out | 1 | Store enable |
+| jump_out | 1 | |
+| lui_control_out | 1 | |
+| beq/bneq/bgeq/blt_control_out | 1 each | |
+| csr_en_out | 1 | Phase 5 |
+| csr_op_out | 2 | Phase 5 |
+| csr_addr_out | 12 | Phase 5 |
+| csr_use_imm_out | 1 | Phase 5 |
+| csr_rdata_out | 32 | Old CSR value (for rd WB) — Phase 5 |
+| mret_en_out | 1 | Phase 5 |
+| ecall_en_out | 1 | Phase 5 |
+| pc_out | 32 | PC of this instruction |
+| read_data1/2_out | 32 each | Register file reads |
+| imm_val_out | 32 | Sign-extended immediate |
+| rs1/rs2/rd_out | 5 each | Register specifiers |
+
+EX/MEM Register (ex_mem_reg)
+| Field | Width | Notes |
+|-------|-------|-------|
+| reg_write_out | 1 | |
+| mem_to_reg_out | 1 | |
+| lb_out | 1 | |
+| sw_out | 1 | |
+| csr_en/op/addr/wdata/rdata_out | varies | Phase 5 |
+| mret_en_out | 1 | Phase 5 |
+| alu_result_out | 32 | Also serves as memory address |
+| read_data2_out | 32 | Store data |
+| rd_out | 5 | |
+
+MEM/WB Register (mem_wb_reg)
+| Field | Width | Notes |
+|-------|-------|-------|
+| reg_write_out | 1 | |
+| mem_to_reg_out | 1 | |
+| csr_en/addr/wdata/rdata_out | varies | Phase 5 |
+| mret_en_out | 1 | Phase 5 |
+| mem_data_out | 32 | Data loaded from memory |
+| alu_result_out | 32 | ALU result (non-load path) |
+| rd_out | 5 | |
+
+---
+
+7. Clock and Reset
+
+- Clock: All flip-flops are positive-edge triggered.
+- Reset: Synchronous, active-high. On reset = 1:
+  - All pipeline registers are zeroed (NOP bubble).
+  - PC is reset to 32'h0000_0000.
+  - Register file is zeroed.
+  - All CSR registers are zeroed.
+  - AXI master FSM returns to IDLE.
+
+---
+
+8. Instruction Flow — Example: add x3, x1, x2
+
+
+Cycle 1 — IF:   PC=0x08; instruction_memory outputs 0x002081B3
+Cycle 2 — ID:   opcode=0110011, funct3=000, funct7=0000000
+                 → alu_control=6'b000001 (ADD), reg_write=1
+                 → rs1=x1, rs2=x2, rd=x3
+                 → Register file reads: read_data1=5, read_data2=10
+Cycle 3 — EX:   ALU: src1=5, src2=10, op=ADD → result=15
+                 branch_taken_EX = 0 (no branch)
+Cycle 4 — MEM:  lb=0, sw=0 → no memory operation; pass-through
+Cycle 5 — WB:   mem_to_reg=0, csr_en=0 → write_data_WB = 15
+                 reg_write_WB=1, rd=x3 → reg_mem[3] = 15
+
+
+---
+
+9. Memory Organization
+
+Instruction Memory
+- Size: 1024 bytes (1 KB)
+- Organization: Byte-addressable, 8-bit cells; instruction_code assembled as {mem[PC+3], mem[PC+2], mem[PC+1], mem[PC]} (little-endian)
+- Access: Combinational (asynchronous read, no wait states)
+- Load: $readmemh("instruction.hex", memory) at simulation start
+- Note: Not connected to the AXI bus; instruction and data memories are physically separate (Harvard architecture)
+
+Data Memory (SRAM — AXI slave)
+- Size: 1024 bytes (256 × 32-bit words)
+- Base Address: 0x0000_0000
+- Organization: Word-addressed, ram[addr[9:2]]; wstrb is always 4'b1111 (full-word only)
+- Access Latency: 3–4 AXI clock cycles (see AXI master FSM)
+
+Peripheral Memory Map
+
+| Address Range | Peripheral | Registers |
+|---------------|------------|-----------|
+| 0x0000_0000 – 0x0000_03FF | SRAM | — |
+| 0x0001_0000 | UART TX | +0x00: TX_DATA (write 8-bit character) |
+| 0x0001_0004 | UART TX | +0x04: STATUS (read bit[0] = tx_busy) |
+| 0x0002_0000 | GPIO | +0x00: GPIO_OUT (write 8-bit output) |
+| 0x0002_0004 | GPIO | +0x04: GPIO_IN  (read 8-bit input) |
+
+> Note: The interconnect in the source code uses addr[31:16] == 16'h0001 for UART and 16'h0002 for GPIO. The test program uses lui x10, 0x10 (= 0x10000) and lui x11, 0x20 (= 0x20000), which means the actual decoded base addresses are 0x0001_0000 and 0x0002_0000 respectively.
+
+---
+
+10. Interface Between Modules
+
+
+instruction_fetch_unit
+    .pc ──────────────────────────────► instruction_memory.pc
+    .branch_taken ◄─────────────────── top_riscv (take_override)
+    .branch_target ◄────────────────── top_riscv (pc_next_override)
+    .stall ◄────────────────────────── combined_pc_stall
+
+instruction_memory.instruction_code ─► if_id_reg.instr_in
+
+control_unit ◄─── instruction_ID (opcode, funct3, funct7, instr[31:20])
+control_unit ───► id_ex_reg (all control signals)
+
+register_file
+    .read_reg_num1/2 ◄──── rs1_ID, rs2_ID (from instruction_ID)
+    .write_reg_num ◄─────── rd_WB
+    .write_data ◄─────────── write_data_WB (WB mux output)
+    .reg_write ◄──────────── reg_write_WB
+
+imm_gen ◄─── instruction_ID
+        ───► id_ex_reg.imm_val_in
+
+csr_file
+    .csr_raddr ◄──── csr_addr_ID (instr_ID[31:20])  ← ID stage READ
+    .csr_rdata ───► csr_rdata_ID → id_ex_reg → ... → mem_wb_reg.csr_rdata_out
+    .csr_waddr ◄──── csr_addr_WB                     ← WB stage WRITE
+    .csr_wdata ◄──── csr_wdata_WB
+    .csr_en    ◄──── csr_en_WB
+    .trap_en   ◄──── trap_flush (from trap FSM in top_riscv)
+    .mret_en   ◄──── mret_flush
+    .mtvec_out ───► trap_pc (PC redirect on trap)
+    .mepc_out  ───► mret_pc (PC redirect on MRET)
+    .timer_irq ───► trap_pending (contributes to trap_flush)
+
+forwarding_unit ◄── rs1_EX, rs2_EX, rd_MEM, reg_write_MEM, rd_WB, reg_write_WB
+               ───► forward_a, forward_b (2-bit mux selects for ALU inputs)
+
+hazard_detection ◄── rs1_ID, rs2_ID, rd_EX, lb_EX, branch_taken_EX
+                ───► pc_stall, if_id_stall, if_id_flush, id_ex_flush
+
+alu ◄─── src1 (forwarded rs1), src2 (forwarded rs2), alu_control, imm_val, shamt
+    ───► result ─► ex_result_final → ex_mem_reg
+
+axi_lite_master ◄── mem_addr, mem_wr_data, mem_sw, mem_lb
+               ───► mem_rd_data, mem_stall
+               ↔── AXI-Lite channels ↔ axi_lite_interconnect
+
+axi_lite_interconnect ↔─ 3× slaves (SRAM, UART, GPIO)
+
+
+
+--- DIRECTORYSTRUCTURE.MD ---
+
+
+Directory Structure Reference
+
+Root Directory: Proccesor/
+
+
+c:\Users\paliw\Desktop\RiscV\Proccesor\
+│
+├── [RTL Source Files — CPU Core]
+│   ├── instruction_fetch_unit.v
+│   ├── INSTRUCTION_MEMORY.v
+│   ├── pipeline_regs.v
+│   ├── control_unit.v
+│   ├── register_file.v
+│   ├── imm_gen.v
+│   ├── alu.v
+│   ├── forwarding_unit.v
+│   ├── hazard_detection.v
+│   ├── csr_file.v
+│   └── top_riscv.v
+│
+├── [RTL Source Files — SoC / Peripherals]
+│   ├── axi_lite_master.v
+│   ├── axi_lite_interconnect.v
+│   ├── axi_lite_sram.v
+│   ├── uart_tx.v
+│   ├── gpio.v
+│   └── top_soc.v
+│
+├── [Legacy / Unused RTL]
+│   ├── data_memory.v        ← superseded by axi_lite_sram.v
+│   ├── data_path.v          ← early prototype; not in build
+│   └── top_tb.v             ← old top-level testbench; superseded by tb_top.sv
+│
+├── [Testbench]
+│   └── testbench/
+│       └── tb_top.sv
+│
+├── [Test Program]
+│   └── instruction.hex
+│
+├── [Build & Run]
+│   └── compile_and_run.bat
+│
+├── [Simulation Artifacts]
+│   ├── simv                 ← compiled simulation binary (iverilog output)
+│   ├── simv_test            ← alternative simulation binary (older build)
+│   └── processor_sim.vcd   ← waveform file (GTKWave compatible)
+│
+├── [Documentation]
+│   ├── README.md
+│   └── docs/
+│       ├── Architecture.md
+│       ├── Pipeline.md
+│       ├── Modules.md
+│       ├── Hazards.md
+│       ├── InstructionSet.md
+│       ├── Verification.md
+│       ├── DirectoryStructure.md   ← this file
+│       ├── Performance.md
+│       └── FutureWork.md
+│
+├── [Change Logs by Phase]
+│   ├── phase2_changes/
+│   ├── phase3_changes/
+│   ├── phase4_changes/
+│   └── phase5_changes/
+│       ├── CHANGELOG.md
+│       └── walkthrough.md
+│
+├── [Optional / Development Tools]
+│   ├── programs/            ← GCC cross-compile workspace (optional C programs)
+│   ├── tools/               ← auxiliary scripts
+│   ├── gen_hex.py           ← Python script to assist hand-assembly of instruction.hex
+│   └── fork                 ← utility / fork script (purpose: auxiliary tooling)
+
+
+---
+
+File-by-File Description
+
+RTL Source — CPU Core
+
+| File | Module | Lines | Description |
+|------|--------|-------|-------------|
+| instruction_fetch_unit.v | instruction_fetch_unit | 23 | Program Counter register. Stall/branch/reset control. |
+| INSTRUCTION_MEMORY.v | instruction_memory | 25 | 1 KB byte-addressable ROM. Loads instruction.hex via $readmemh. Little-endian assembly. |
+| pipeline_regs.v | if_id_reg, id_ex_reg, ex_mem_reg, mem_wb_reg | 326 | All four pipeline registers in one file. Each has flush/stall control and complete field sets. |
+| control_unit.v | control_unit | 170 | Combinational opcode decoder. Produces all control signals. Phase 5: adds Zicsr/MRET/ECALL decode. |
+| register_file.v | register_file | 37 | 32 × 32-bit integer register file. x0 hardwired to 0. Includes WB→ID combinational bypass. |
+| imm_gen.v | imm_gen | 36 | Sign-extends immediate for all 5 RISC-V format types (I, S, B, U, J). |
+| alu.v | alu | 149 | 32-bit ALU. Implements ~24 operations via a 6-bit custom opcode. Includes both register and immediate variants. |
+| forwarding_unit.v | forwarding_unit | 37 | Combinational forwarding selector. Generates 2-bit forward_a and forward_b for EX mux. |
+| hazard_detection.v | hazard_detection | 41 | Detects load-use stalls and branch/jump taken. Drives PC stall and pipeline flushes. |
+| csr_file.v | csr_file | 178 | Machine-mode CSR register file. Dual-port (ID read, WB write). Trap FSM interface. mcycle counter. Timer IRQ. |
+| top_riscv.v | top_riscv | 509 | CPU core top. Wires all pipeline stages. Implements trap FSM and PC mux priority. |
+
+RTL Source — SoC / Peripherals
+
+| File | Module | Lines | Description |
+|------|--------|-------|-------------|
+| axi_lite_master.v | axi_lite_master | 147 | CPU→AXI-Lite bridge. 6-state FSM. Drives AW+W simultaneously. Latches read data. |
+| axi_lite_interconnect.v | axi_lite_interconnect | 133 | Combinational 1-master / 3-slave AXI-Lite address decoder. Decodes bits[31:16] of address. |
+| axi_lite_sram.v | axi_lite_sram | 108 | 256-word (1 KB) synchronous SRAM. AXI-Lite slave. Ignores wstrb (full-word only). |
+| uart_tx.v | uart_tx | 189 | UART 8N1 TX-only peripheral. AXI-Lite slave. Parameter CLKS_PER_BIT sets baud rate. |
+| gpio.v | gpio | 116 | 8-bit GPIO. AXI-Lite slave. Output at offset 0x00, input at offset 0x04. |
+| top_soc.v | top_soc | 160 | SoC shell. Instantiates all modules and connects them with named wire bundles. |
+
+Test Program
+
+| File | Description |
+|------|-------------|
+| instruction.hex | Hand-assembled RISC-V binary. Byte-per-line hex format, little-endian. 22 instructions (88 bytes). Comments above the hex data document each instruction. |
+
+Build and Testbench
+
+| File | Description |
+|------|-------------|
+| compile_and_run.bat | Windows batch script. Compiles with iverilog -gsystem-verilog, then executes with vvp. |
+| testbench/tb_top.sv | Self-checking SystemVerilog testbench. 19 assertions. VCD dump. 500-cycle simulation. |
+
+Legacy / Unused Files
+
+| File | Status | Notes |
+|------|--------|-------|
+| data_memory.v | Superseded | Original single-cycle data memory. Replaced by axi_lite_sram.v when AXI bus was added. |
+| data_path.v | Superseded | Early prototype datapath, not included in the build command. |
+| top_tb.v | Superseded | Old Verilog testbench. Replaced by testbench/tb_top.sv. |
+
+Simulation Outputs
+
+| File | Description |
+|------|-------------|
+| processor_sim.vcd | Value Change Dump waveform from most recent simulation run. Open with GTKWave. Approximately 367 KB for a 500-cycle run. |
+| simv | Compiled simulation binary (Icarus VVP format). |
+| simv_test | Alternative binary from an older build (kept for reference). |
+
+Development Tools
+
+| File/Dir | Description |
+|----------|-------------|
+| gen_hex.py | Python helper for hand-assembling instruction.hex. Assists with byte ordering and comment generation. |
+| programs/ | Optional GCC cross-compile workspace. Contains compile scripts for targeting the processor with C programs. |
+| tools/ | Auxiliary scripts for simulation or debugging. |
+| fork | Small utility script (purpose: process forking for parallel compilation; context-specific). |
+
+Change History
+
+| Directory | Contents |
+|-----------|----------|
+| phase2_changes/ | Logs from Phase 2 (basic pipeline, forwarding, hazards) |
+| phase3_changes/ | Logs from Phase 3 (self-checking testbench, instruction encoding validation) |
+| phase4_changes/ | Logs from Phase 4 (AXI-Lite SoC: UART, GPIO, SRAM) |
+| phase5_changes/ | Logs from Phase 5 (CSR file, Zicsr extension, Trap FSM). Includes CHANGELOG.md and walkthrough.md. |
+
+
+--- FUTUREWORK.MD ---
+
+
+Future Work
+
+This document outlines realistic improvements to the processor, organized by effort and impact. Each suggestion identifies what is missing in the current implementation and what would need to change.
+
+---
+
+Priority 1 — Complete the Existing ISA (Near-Term)
+
+1.1 JALR — Indirect Jump
+What is missing: The JALR opcode (1100111) is decoded by imm_gen (as I-type) but the control_unit does not emit any control signals for it. Programs compiled with GCC use jalr ra, 0(ra) for function returns.
+
+Required changes:
+- Add a jalr case to control_unit.v (similar to jump, but branch target = rs1 + imm, not PC + imm)
+- In top_riscv.v, compute branch_target_EX = alu_src1 + imm_val_EX for JALR
+- Add jalr to the hazard detection forwarding paths (rs1 of JALR must be forwarded)
+
+Effort: Medium (2–3 days). Required to run any GCC-compiled C code.
+
+---
+
+1.2 Sub-Word Memory Access (LB, LH, LBU, LHU, SB, SH)
+What is missing: The AXI master drives wstrb = 4'b1111 always and reads a full 32-bit word on every load. The control unit accepts the load/store opcode group (funct3 is decoded for ALU address only), but sub-word sign extension and byte enable are absent.
+
+Required changes:
+- Pass funct3 through pipeline registers to the WB stage (for load sign extension)
+- In WB: implement a byte/halfword extractor (sign or zero extend based on funct3)
+- In AXI master: set wstrb from the address alignment and funct3 of the store instruction
+- In SRAM: apply wstrb as a byte-enable mask
+
+Effort: Medium (1 week). Required for correct char, short, uint8_t access in C.
+
+---
+
+1.3 AUIPC — Add Upper Immediate to PC
+What is missing: AUIPC opcode (0010111) is in imm_gen but the control unit does not decode it. Position-independent code requires AUIPC for computing addresses relative to the instruction address.
+
+Required changes:
+- Add an auipc case to control_unit.v (set reg_write=1, alu_control for ADD)
+- In top_riscv.v, EX stage: when auipc, set alu_src1 = pc_EX instead of forwarded rs1
+
+Effort: Small (1–2 days).
+
+---
+
+1.4 BLTU / BGEU — Unsigned Branches
+What is missing: funct3 = 110 (BLTU) and funct3 = 111 (BGEU) are not decoded in the control unit. Only BEQ/BNE/BLT/BGE are implemented.
+
+Required changes:
+- Add bltu_control and bgeu_control outputs to control_unit.v
+- Add corresponding ALU opcodes for unsigned comparisons (already have SLTU, can reuse)
+- Wire new controls through the pipeline registers
+
+Effort: Small (1 day).
+
+---
+
+Priority 2 — Performance (Medium-Term)
+
+2.1 Static Branch Predictor / Predict-Not-Taken
+Current behaviour: Always flush 2 instructions on every branch (whether taken or not). This wastes 2 cycles per branch instruction, even for branches that are not taken.
+
+Suggested improvement: Predict-not-taken.
+- If the branch is not taken: no flush needed (instructions in IF/ID are correct).
+- If the branch is taken: flush IF/ID as today.
+- Expected improvement: 50% reduction in branch penalties for code with ~50% taken branches.
+
+Required changes:
+- Modify hazard_detection.v to flush only when branch_taken = 1, not when branch is in EX (current code already does this — verify that if_id_flush only fires when the branch is resolved as taken).
+- Current implementation note: The current hazard_detection flushes on branch_taken || jump_taken, meaning it only flushes when taken. This is already predict-not-taken behaviour for branches. JAL always flushes (correct, since JAL is always taken).
+
+Effort: Potentially no change needed — verify current behaviour against predict-not-taken definition.
+
+---
+
+2.2 Instruction Cache (L1 I-Cache)
+Current behaviour: Instruction memory is a 1 KB combinational ROM with zero-cycle access. It is not connected to the AXI bus and cannot be extended.
+
+Suggested improvement: Replace instruction_memory with a small direct-mapped instruction cache (e.g., 4 KB, 4-way set-associative) backed by AXI-connected external flash or SDRAM.
+
+Required changes:
+- New icache.v module: tag + data arrays, hit/miss detection
+- On cache miss: fetch line from AXI-connected program memory (new peripheral slave)
+- Add cache stall signal to combined_pc_stall
+
+Effort: Large (2–4 weeks).
+
+---
+
+2.3 Data Cache (L1 D-Cache)
+Current behaviour: Every LW/SW incurs ~4 cycles of AXI latency. This is the dominant CPI contributor (see [Performance.md](Performance.md)).
+
+Suggested improvement: Add a write-through or write-back data cache between the CPU pipeline and the AXI master. A 4 KB, 4-way set-associative cache with a ~90% hit rate would reduce effective memory latency from 4 cycles to ~0.4 cycles average.
+
+Required changes:
+- New dcache.v module: tag + data arrays, LRU replacement
+- AXI master handles cache-miss refill and write-back only
+- Modify mem_stall to reflect cache hit/miss status
+
+Effort: Large (2–4 weeks).
+
+---
+
+2.4 Pipeline Bypass for Memory-Mapped Operations
+Current behaviour: All LW/SW go through the AXI master regardless of address. Even a load from the SRAM at address 0x00000000 takes 4+ cycles.
+
+Alternative: Keep a small tightly-coupled data memory (TCM) accessible in 1 cycle for addresses in a configured range, with the AXI path used only for peripheral addresses. This preserves single-cycle SRAM access while still supporting AXI peripherals.
+
+Effort: Medium (1 week).
+
+---
+
+Priority 3 — Privilege and Security (Medium-Term)
+
+3.1 Complete RISC-V Trap Infrastructure
+What is missing:
+- The timer IRQ path is implemented in csr_file.v but not end-to-end verified (no test that actually redirects execution to mtvec).
+- ECALL sets mcause = 11 (M-mode ECALL) but the cause codes for timer interrupt (0x80000007 = MTIP) need verification against the RISC-V specification.
+- EBREAK is treated identically to ECALL.
+
+Required changes:
+- Add an end-to-end trap test: set mtimecmp, wait, verify jump to mtvec, verify mepc saved correctly
+- Implement distinct EBREAK handling (separate cause code)
+- Verify mcause encoding against [RISC-V Privileged Specification §3.1.16](https://github.com/riscv/riscv-isa-manual)
+
+Effort: Small–Medium (3–5 days for test only; longer for spec-correct cause codes).
+
+---
+
+3.2 Supervisor Mode (S-mode)
+What is missing: The current implementation only supports M-mode (Machine mode). No U-mode (User mode) or S-mode (Supervisor mode) exists.
+
+Required changes:
+- Add sstatus, stvec, sepc, scause, sscratch, sip, sie to csr_file.v
+- Add privilege-level register (2-bit) that transitions on trap/SRET
+- Implement memory protection (PMP — Physical Memory Protection) or virtual memory (MMU with page tables — very large effort)
+
+Effort: Large (weeks to months). Required to run an operating system.
+
+---
+
+Priority 4 — ISA Extensions (Long-Term)
+
+4.1 RV32M — Multiply and Divide
+What is missing: No hardware multiplier or divider. MUL, MULH, MULHSU, MULHU, DIV, DIVU, REM, REMU all use opcode 0110011 with funct7 = 0000001.
+
+Required changes:
+- Add funct7 = 0000001 case to R-type decode in control_unit.v
+- Implement a multiplier (2-stage pipelined 32×32→64-bit multiply is typical)
+- Implement a divider (iterative or non-restoring; typically 32+ cycle latency, requiring a stall mechanism)
+- Extend pipeline registers to carry multiply/divide result
+
+Effort: Medium–Large (2–4 weeks for full M extension).
+
+---
+
+4.2 RV32A — Atomic Extension
+What is missing: LR.W / SC.W / AMO* instructions for atomic memory operations (required for multi-threaded code and OS primitives).
+
+Required changes:
+- Significant AXI master changes (exclusive access / reservation tracking)
+- Or: use the existing single-core nature and implement atomics as load+compute+store with interrupt-disabled critical sections
+
+Effort: Large. Lower priority for single-hart design.
+
+---
+
+4.3 RV32F / RV32D — Floating-Point
+What is missing: No FPU. Floating-point operations require IEEE 754 execution units.
+
+Effort: Very large (months). Typically implemented as a separate functional unit with dedicated pipeline stages.
+
+---
+
+Priority 5 — SoC Extensions (Long-Term)
+
+5.1 UART RX — Bidirectional Serial
+What is missing: uart_tx.v is TX-only. No RX sampler, shift register, or status register exists.
+
+Required changes:
+- Add UART RX state machine to uart_tx.v (or create uart_rx.v)
+- Add RX_DATA register at offset 0x08 and RX_VALID status at 0x0C
+- Connect uart_rx_pin as a SoC input
+
+Effort: Small–Medium (3–5 days).
+
+---
+
+5.2 PLIC — Platform-Level Interrupt Controller
+What is missing: The ext_irq input is present but wired to 0 in the testbench. There is no interrupt priority encoder, enable register, or claim/complete register file (PLIC).
+
+Required changes:
+- Implement a basic PLIC with priority registers and claim/complete semantics
+- Map PLIC to an AXI address region
+- Connect peripheral interrupt lines (e.g., UART TX-done, GPIO edge detect) to PLIC inputs
+- Wire PLIC MEI output to ext_irq
+
+Effort: Medium (1–2 weeks).
+
+---
+
+5.3 Systolic Array Integration
+What is missing: No matrix-multiply accelerator. A systolic array could be integrated as an AXI-mapped accelerator slave, accepting operand matrices and returning results.
+
+Required changes:
+- Design or instantiate a systolic array (e.g., 4×4 INT8 MAC array)
+- Map as an AXI-Lite slave at a new address region
+- Write driver software using existing SW/LW to feed data and read results
+- Optional: add CSR-mapped interrupts to signal completion
+
+Effort: Large. Requires co-design of hardware and software stack.
+
+---
+
+5.4 DMA Controller
+What is missing: All data transfers are CPU-directed (PIO — Programmed I/O). A DMA controller would allow bulk memory-to-peripheral transfers without CPU involvement.
+
+Required changes:
+- New AXI-Lite master (the DMA) alongside the existing CPU AXI master — requires arbitration
+- Upgrade axi_lite_interconnect to a 2-master / N-slave fabric (or add an AXI arbiter)
+
+Effort: Large.
+
+---
+
+Summary
+
+| Improvement | Priority | Effort | Impact |
+|-------------|----------|--------|--------|
+| JALR | 1 | Medium | Enables GCC-compiled C code |
+| Sub-word memory (LB/SB/etc.) | 1 | Medium | Correct char/short access |
+| AUIPC | 1 | Small | Position-independent code |
+| BLTU / BGEU | 1 | Small | Correct unsigned comparisons |
+| Static branch predictor | 2 | Very small | Verify current behaviour |
+| L1 D-Cache | 2 | Large | 10× throughput improvement |
+| L1 I-Cache | 2 | Large | Enables external program memory |
+| Trap verification test | 3 | Small | Confidence in CSR correctness |
+| RV32M (multiply/divide) | 4 | Medium | Required for most real programs |
+| UART RX | 5 | Small | Bidirectional serial |
+| PLIC | 5 | Medium | Proper interrupt management |
+| S-mode + MMU | 3 | Very large | Linux capable |
+| RV32F/D | 4 | Very large | Floating-point |
+| Systolic array | 5 | Large | ML acceleration |
+
+
+--- HAZARDS.MD ---
+
+
+Hazard Handling Reference
+
+Overview
+
+The pipeline implements three categories of hazard resolution:
+
+| Hazard Type | Resolution | Penalty |
+|-------------|------------|---------|
+| RAW (register–after–write) — EX→EX | Forwarding | 0 cycles |
+| RAW (register–after–write) — MEM→EX | Forwarding | 0 cycles |
+| RAW (load–use) | Stall + forwarding | 1 cycle |
+| Control (branch/jump) | Flush 2 instructions | 2 cycles |
+| Control (trap) | Flush all 4 stages | 4+ cycles |
+| Structural (AXI latency) | Global pipeline stall | 4 cycles (typical) |
+
+---
+
+1. Data Hazards and Forwarding
+
+Problem
+
+When an instruction in EX needs a register value that has not yet been written back by a preceding instruction, the pipeline would normally stall or read stale data.
+
+Solution: EX→EX and MEM→EX Forwarding
+
+The forwarding_unit module computes two 2-bit forwarding selects (forward_a for rs1, forward_b for rs2) that control muxes in the EX stage.
+
+Priority: EX/MEM forwarding takes priority over MEM/WB forwarding.
+
+
+forward_a encoding:
+  2'b00 → use read_data1_EX (from register file, no hazard)
+  2'b01 → use alu_result_MEM (forward from EX/MEM register — EX→EX)
+  2'b10 → use write_data_WB  (forward from MEM/WB register — MEM→EX)
+
+forward_b: same encoding for rs2
+
+
+Forwarding conditions (for rs1 / forward_a):
+
+verilog
+// EX→EX: instruction immediately before needs its result
+if (ex_mem_reg_write && (ex_mem_rd != 0) && (ex_mem_rd == id_ex_rs1))
+    forward_a = 2'b01;
+// MEM→EX: instruction two places before needs its result
+else if (mem_wb_reg_write && (mem_wb_rd != 0) && (mem_wb_rd == id_ex_rs1))
+    forward_a = 2'b10;
+
+
+Guard: rd != 0 prevents forwarding from instructions writing to x0 (which is always zero).
+
+Diagram: EX→EX Forwarding
+
+
+Cycle:   1    2    3    4    5
+         ──────────────────────
+ADD:     IF   ID   EX   MEM  WB
+                    └─────┐
+SUB:          IF   ID  →EX  MEM  WB
+                        ↑
+                   forward_a = 2'b01
+                   src1 = alu_result_MEM (ADD result)
+
+
+Diagram: MEM→EX Forwarding
+
+
+Cycle:   1    2    3    4    5    6
+         ─────────────────────────────
+ADD:     IF   ID   EX   MEM  WB
+                              └──────┐
+NOP:          IF   ID   EX   MEM   WB
+AND:               IF   ID  →EX   MEM  WB
+                             ↑
+                        forward_a = 2'b10
+                        src1 = write_data_WB (ADD result)
+
+
+---
+
+2. Load-Use Hazard
+
+Problem
+
+A LW instruction writes its result to a register only after the MEM stage. The instruction immediately following the LW — if it reads the loaded register — cannot be forwarded to in EX because the data is not yet available.
+
+
+Cycle:   1    2    3    4    5
+LW:      IF   ID   EX   MEM  WB   ← data available at end of cycle 4 (MEM)
+ADD:          IF   ID   EX   ← ADD needs data at cycle 3 (start of EX) — TOO EARLY
+
+
+Solution: One-Cycle Stall
+
+The hazard_detection module detects this condition and:
+1. Stalls the PC (pc_stall = 1) — prevents the PC from advancing
+2. Stalls the IF/ID register (if_id_stall = 1) — prevents the fetched instruction from advancing
+3. Flushes the ID/EX register (id_ex_flush = 1) — inserts a NOP bubble into EX
+
+verilog
+if (id_ex_lb && ((id_ex_rd == if_id_rs1) || (id_ex_rd == if_id_rs2))) begin
+    pc_stall    = 1;
+    if_id_stall = 1;
+    id_ex_flush = 1;
+end
+
+
+Timing Diagram
+
+
+Cycle:   1    2    3    4    5    6    7
+         ──────────────────────────────────────────
+LW:      IF   ID   EX  [MEM MEM MEM MEM] WB
+                    ↑ lb=1 detected in EX
+ADD:          IF   ID  [STALL] ID   EX   MEM  WB
+                        ↑ stall inserted
+
+
+Note: AXI adds additional MEM stall cycles on top of the 1-cycle load-use stall. Forwarding from MEM/WB occurs after the stall resolves.
+
+---
+
+3. Branch Hazards
+
+Problem
+
+Branch outcome (taken/not-taken) and target address are resolved at the end of the EX stage. By that time, two instructions that should not have been fetched (at IF and ID stages) are already in the pipeline.
+
+
+Cycle:   1    2    3    4    5
+BEQ:     IF   ID   EX ← resolved here
+         +1:       IF   ID  [must flush]
+         +2:            IF  [must flush]
+target:                  IF   ID   EX   ...
+
+
+Solution: Flush on Branch Taken
+
+When branch_taken_EX = 1 (or jump_EX = 1):
+- if_id_flush = 1 — clears the IF/ID register (replaces the instruction at +1 with a NOP)
+- id_ex_flush = 1 — clears the ID/EX register (replaces the instruction at +2 with a NOP)
+
+The hazard_detection module drives both flushes:
+
+verilog
+if (branch_taken || jump_taken) begin
+    if_id_flush = 1;
+    id_ex_flush = 1;
+end
+
+
+Branch penalty: 2 wasted cycles (always-flush, no prediction).
+
+Timing Diagram: Branch Taken
+
+
+Cycle:   1    2    3    4    5    6
+         ────────────────────────────────
+BEQ:     IF   ID   EX   MEM  WB
+                   └─ branch_taken=1, flush IF and ID
+         +1:       IF  [flushed→NOP]
+         +2:            IF [flushed→NOP]
+target:                       IF   ID   EX   ...
+
+
+---
+
+4. Trap Flush
+
+Problem
+
+On an ECALL or timer interrupt (detected in EX), the pipeline must be redirected to mtvec. All instructions that entered the pipeline after the trapping instruction are invalid.
+
+Solution: 4-Stage Flush
+
+
+trap_flush = (timer_irq | ecall_in_EX) & ~mem_stall
+
+
+When trap_flush fires:
+- IF/ID register is flushed
+- ID/EX register is flushed (via combined_id_ex_flush)
+- EX/MEM register is flushed (trapped instruction itself is squashed)
+- MEM/WB register is flushed (any older instruction that happened to be in MEM)
+- PC overrides to mtvec
+
+> Note: The implementation flushes all four pipeline registers simultaneously for one cycle. The trapping instruction at EX is squashed (not written back). The EPC points to pc_EX (the address of the trapping instruction or the next instruction for interrupts).
+
+---
+
+5. AXI Structural Stall
+
+Problem
+
+The AXI-Lite master takes multiple clock cycles to complete a memory transaction (read or write). The pipeline must freeze while waiting.
+
+Solution: Global Stall via mem_stall
+
+
+mem_stall = (mem_sw || mem_lb) && (state != DONE)
+
+
+While mem_stall = 1:
+- PC does not advance (combined_pc_stall = stall_pc | mem_stall)
+- IF/ID register holds (combined_if_id_stall = if_id_stall | mem_stall)
+- ID/EX register holds (stall input)
+- EX/MEM register holds (stall input)
+- MEM/WB register holds (stall input)
+
+The stall is released exactly when the AXI master enters the DONE state. The DONE state transitions back to IDLE in one clock, so mem_stall deasserts for one cycle, allowing the pipeline to advance by one stage.
+
+Stall Timing
+
+
+Cycle:   1    2    3    4    5    6    7    8
+         ──────────────────────────────────────
+LW:      IF   ID   EX  [──── AXI stall (4 cycles) ────] WB
+              +1:  IF  [hold hold hold hold hold] ID  EX ...
+
+
+---
+
+6. Forwarding Priority Interaction
+
+When a load-use stall occurs and then the load result is needed one instruction later, MEM→EX forwarding handles the second case with zero additional penalty:
+
+
+Cycle:   1    2    3    4    5    6    7    8    9
+LW:      IF   ID   EX  [AXI stall]   MEM  WB
+              ADD:  IF   ID  [STALL]  ID   EX←fwd MEM  WB
+                              ↑ load-use stall   ↑ MEM→EX forward
+
+
+---
+
+7. Hazard Summary Table
+
+
+Instruction pair          Hazard type          Resolution          Penalty
+─────────────────────────────────────────────────────────────────────────────
+ADD x3, x1, x2           RAW (EX→EX)          Forwarding          0 cycles
+SUB x4, x3, x1
+
+ADD x3, x1, x2           RAW (MEM→EX)         Forwarding          0 cycles
+NOP
+AND x5, x3, x4
+
+LW  x6, 0(x5)            Load-Use RAW          Stall + fwd         1 cycle
+ADD x7, x6, x1
+
+BEQ x1, x2, target       Control (branch)      2-way flush         2 cycles
+  (branch taken)
+
+ECALL                     Control (trap)        4-way flush         4+ cycles
+
+SW  x3, 0(x5)            Structural (AXI)      Global stall        4 cycles
+─────────────────────────────────────────────────────────────────────────────
+
+
+
+--- INSTRUCTIONSET.MD ---
+
+
+Instruction Set Reference — RV32I + Zicsr
+
+> All instructions are 32 bits wide, little-endian encoding.  
+> Only instructions actually decoded and exercised in the RTL are listed.
+
+---
+
+Opcode Summary
+
+| Opcode (binary) | Opcode (hex) | Instruction Type | Instructions |
+|-----------------|-------------|-----------------|--------------|
+| 0110011 | 0x33 | R-type | ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND |
+| 0010011 | 0x13 | I-type ALU | ADDI, SLLI, SLTI, SLTIU, XORI, SRLI, SRAI, ORI, ANDI |
+| 0000011 | 0x03 | Load | LW (LB/LH/LBU/LHU opcode accepted, AXI byte-enable not implemented) |
+| 0100011 | 0x23 | Store | SW (SB/SH opcode accepted, wstrb always 4'b1111) |
+| 1100011 | 0x63 | Branch | BEQ, BNE, BLT, BGE |
+| 0110111 | 0x37 | U-type | LUI |
+| 1101111 | 0x6F | J-type | JAL |
+| 1110011 | 0x73 | SYSTEM | CSRRW, CSRRS, CSRRC, CSRRWI, CSRRSI, CSRRCI, ECALL, MRET |
+
+---
+
+R-Type Instructions
+
+Format: [funct7][rs2][rs1][funct3][rd][opcode]
+
+| Instruction | funct7 | funct3 | ALU Op Code | Description |
+|-------------|--------|--------|-------------|-------------|
+| ADD | 0000000 | 000 | 6'b000001 | rd = rs1 + rs2 |
+| SUB | 0100000 | 000 | 6'b000010 | rd = rs1 − rs2 |
+| SLL | 0000000 | 001 | 6'b000011 | rd = rs1 << rs2[4:0] |
+| SLT | 0000000 | 010 | 6'b000100 | rd = (rs1 < rs2) signed ? 1 : 0 |
+| SLTU | 0000000 | 011 | 6'b000101 | rd = (rs1 < rs2) unsigned ? 1 : 0 |
+| XOR | 0000000 | 100 | 6'b000110 | rd = rs1 ^ rs2 |
+| SRL | 0000000 | 101 | 6'b000111 | rd = rs1 >> rs2[4:0] (logical) |
+| SRA | 0100000 | 101 | 6'b001000 | rd = rs1 >>> rs2[4:0] (arithmetic) |
+| OR | 0000000 | 110 | 6'b001001 | rd = rs1 \| rs2 |
+| AND | 0000000 | 111 | 6'b001010 | rd = rs1 & rs2 |
+
+Execution stages: EX (ALU), WB (register write)
+
+---
+
+I-Type ALU Instructions
+
+Format: [imm[11:0]][rs1][funct3][rd][opcode]
+
+| Instruction | funct3 | funct7 (for shifts) | ALU Op Code | Description |
+|-------------|--------|---------------------|-------------|-------------|
+| ADDI | 000 | — | 6'b001011 | rd = rs1 + sign_ext(imm) |
+| SLLI | 001 | 0000000 | 6'b001100 | rd = rs1 << imm[4:0] |
+| SLTI | 010 | — | 6'b100011 | rd = (rs1 < sign_ext(imm)) signed |
+| SLTIU | 011 | — | 6'b100100 | rd = (rs1 < sign_ext(imm)) unsigned |
+| XORI | 100 | — | 6'b001111 | rd = rs1 ^ sign_ext(imm) |
+| SRLI | 101 | 0000000 | 6'b010000 | rd = rs1 >> imm[4:0] (logical) |
+| SRAI | 101 | 0100000 | 6'b001000 | rd = rs1 >>> imm[4:0] (arithmetic) |
+| ORI | 110 | — | 6'b010001 | rd = rs1 \| sign_ext(imm) |
+| ANDI | 111 | — | 6'b001110 | rd = rs1 & sign_ext(imm) |
+
+> SLTI implementation note: The control unit maps SLTI (funct3=010) to ALU op 6'b100011, which implements (imm_val_r < src1) ? 1 : 0. This is a signed comparison of the sign-extended immediate against rs1. The operand order is reversed relative to the RISC-V specification (rs1 < imm), but the immediate and register roles are maintained correctly by the way imm_val_r and src1 are passed to the ALU.
+
+Execution stages: EX (ALU), WB (register write)
+
+---
+
+Load Instructions
+
+Format: [imm[11:0]][rs1][funct3][rd][opcode]
+
+| Instruction | funct3 | Description | ALU Op Code |
+|-------------|--------|-------------|-------------|
+| LW | 010 | rd = mem[rs1 + sign_ext(imm)] (32-bit word) | 6'b001011 (ADDI path) |
+
+> Address computation: Uses the ADDI ALU path. The effective address rs1 + imm is computed in EX and passed as alu_result_MEM = mem_addr to the AXI master.  
+> Data width: The AXI master always reads a full 32-bit word (wstrb = 4'b1111 is a write signal; reads return the full word). Only LW is practically supported.  
+> Memory system: Triggers a 4-cycle AXI read transaction; pipeline stalls for the duration.
+
+Execution stages: EX (address), MEM (AXI read), WB (register write from mem_data)
+
+---
+
+Store Instructions
+
+Format: [imm[11:5]][rs2][rs1][funct3][imm[4:0]][opcode]
+
+| Instruction | funct3 | Description | ALU Op Code |
+|-------------|--------|-------------|-------------|
+| SW | 010 | mem[rs1 + sign_ext(imm)] = rs2 (32-bit word) | 6'b001011 (ADDI path) |
+
+> Address computation: Same ADDI ALU path as load.  
+> Data written: read_data2_EX (forwarded rs2) is passed as write_data_MEM.  
+> Memory system: Triggers a 4-cycle AXI write transaction; pipeline stalls for the duration.  
+> Note: reg_write = 0 for store instructions; no register file write occurs.
+
+Execution stages: EX (address), MEM (AXI write)
+
+---
+
+Branch Instructions
+
+Format: [imm[12,10:5]][rs2][rs1][funct3][imm[4:1,11]][opcode]
+
+| Instruction | funct3 | ALU Op Code | Branch Condition |
+|-------------|--------|-------------|-----------------|
+| BEQ | 000 | 6'b011011 | rs1 == rs2 |
+| BNE | 001 | 6'b011100 | rs1 != rs2 |
+| BLT | 100 | 6'b100000 | rs1 < rs2 (signed) |
+| BGE | 101 | 6'b011111 | rs2 >= rs1 (signed) |
+
+> Branch target: pc_EX + sign_ext(imm). The 13-bit B-type immediate is decoded by imm_gen (bit[0] is always 0, ensuring 2-byte alignment).  
+> Resolution stage: EX. Both branch condition evaluation and target address computation happen in EX.  
+> Penalty: 2 cycles (IF and ID stages are flushed when branch is taken).  
+> BLTU / BGEU: Not implemented in the current control unit.
+
+---
+
+U-Type Instructions
+
+Format: [imm[31:12]][rd][opcode]
+
+| Instruction | Opcode | Description | Pipeline Handling |
+|-------------|--------|-------------|-------------------|
+| LUI | 0110111 | rd = {imm[31:12], 12'b0} | lui_control=1 bypasses ALU; EX mux selects imm_val_EX directly |
+
+> AUIPC: Opcode 0010111 is included in imm_gen but is not decoded by the control unit. The instruction is accepted by imm_gen but all control signals remain at default zero (NOP). AUIPC is not supported.
+
+---
+
+J-Type Instructions
+
+Format: [imm[20,10:1,11,19:12]][rd][opcode]
+
+| Instruction | Opcode | Description |
+|-------------|--------|-------------|
+| JAL | 1101111 | rd = PC + 4; PC = PC + sign_ext(imm) |
+
+> rd = PC+4: The jump=1 control causes the EX mux to compute ex_result_final = pc_EX + 4 (return address).  
+> Branch target: branch_target_EX = pc_EX + imm_val_EX.  
+> JALR: Opcode 1100111 is included in imm_gen (I-type decode) but is not decoded by the control unit. JALR is not supported.
+
+---
+
+CSR Instructions (Zicsr Extension)
+
+Format: [csr[11:0]][rs1/zimm][funct3][rd][1110011]
+
+| Instruction | funct3 | csr_op | csr_use_imm | Description |
+|-------------|--------|--------|-------------|-------------|
+| CSRRW | 001 | 2'b01 | 0 | rd = CSR; CSR = rs1 |
+| CSRRS | 010 | 2'b10 | 0 | rd = CSR; CSR \|= rs1 |
+| CSRRC | 011 | 2'b11 | 0 | rd = CSR; CSR &= ~rs1 |
+| CSRRWI | 101 | 2'b01 | 1 | rd = CSR; CSR = zimm (5-bit, zero-extended) |
+| CSRRSI | 110 | 2'b10 | 1 | rd = CSR; CSR \|= zimm |
+| CSRRCI | 111 | 2'b11 | 1 | rd = CSR; CSR &= ~zimm |
+
+> Atomic semantics: The old CSR value is captured in the ID stage and propagates to WB for the register file write. The new CSR value is written in the WB stage. Both operations are committed in the same cycle.  
+> rd = x0: When rd = x0, the register file write is suppressed (guarded in register_file). The CSR write still occurs.  
+> Pipeline depth: CSR signals propagate through all 4 pipeline registers (ID/EX → EX/MEM → MEM/WB), matching the 5-stage depth.
+
+Supported CSR Addresses
+
+| Address | Name | Access | Reset | Description |
+|---------|------|--------|-------|-------------|
+| 0x300 | mstatus | RW | 0 | Machine status; bit[3]=MIE, bit[7]=MPIE |
+| 0x304 | mie | RW | 0 | Interrupt enable; bit[7]=MTIE |
+| 0x305 | mtvec | RW | 0 | Trap vector base address |
+| 0x340 | mscratch | RW | 0 | Scratch for trap handlers |
+| 0x341 | mepc | RW | 0 | Exception return address |
+| 0x342 | mcause | RW | 0 | Trap cause (bit[31]=1 for interrupt) |
+| 0x344 | mip | RO | 0 | Pending interrupts (bit[7]=MTIP, bit[11]=MEIP) |
+| 0xB00 | mcycle | RW | 0 | Cycle counter low 32 bits (software-writable for reset) |
+| 0xB80 | mcycleh | RW | 0 | Cycle counter high 32 bits |
+| 0xF14 | mhartid | RO | 0 | Hardware thread ID (hardwired to 0) |
+| 0x321 | mtimecmp | RW | 0 | Timer compare (custom — not standard RISC-V CLINT) |
+
+---
+
+Privileged Instructions
+
+| Instruction | Encoding | funct3 | instr[31:20] | Description |
+|-------------|----------|--------|--------------|-------------|
+| ECALL | 0x00000073 | 000 | 0x000 | Triggers M-mode exception; cause = 11 |
+| MRET | 0x30200073 | 000 | 0x302 | Returns from trap handler; PC = mepc; restores MIE |
+
+> EBREAK: Opcode matches ECALL (funct3=000) but with a different immediate. The current implementation treats all non-MRET SYSTEM/funct3=000 instructions as ECALL.
+
+---
+
+ALU Operation Code Reference
+
+The 6-bit alu_control signal is a custom encoding internal to this design. It does not correspond to a standard RISC-V encoding.
+
+| alu_control | Mnemonic | Operation |
+|-------------|----------|-----------|
+| 6'b000001 | ADD | src1 + src2 |
+| 6'b000010 | SUB | src1 − src2 |
+| 6'b000011 | SLL | src1 << src2 |
+| 6'b000100 | SLT | (src1 < src2) ? 1 : 0 (signed) |
+| 6'b000101 | SLTU | ($unsigned(src1) < $unsigned(src2)) ? 1 : 0 |
+| 6'b000110 | XOR | src1 ^ src2 |
+| 6'b000111 | SRL | src1 >> src2 (logical) |
+| 6'b001000 | SRA | src1 >>> src2 (arithmetic) |
+| 6'b001001 | OR | src1 \| src2 |
+| 6'b001010 | AND | src1 & src2 |
+| 6'b001011 | ADDI | src1 + imm_val_r |
+| 6'b001100 | SLLI | imm_val_r << shamt |
+| 6'b001110 | ANDI | src1 & imm_val_r |
+| 6'b001111 | XORI | src1 << imm_val_r *(see note)* |
+| 6'b010000 | SRLI | src1 >> imm_val_r |
+| 6'b010001 | ORI | src1 \| imm_val_r |
+| 6'b011011 | BEQ | (src1 == src2) ? 1 : 0 |
+| 6'b011100 | BNE | (src1 != src2) ? 1 : 0 |
+| 6'b011111 | BGE | (src2 >= src1) ? 1 : 0 |
+| 6'b100000 | BLT | (src1 < src2) ? 1 : 0 |
+| 6'b100011 | SLTI | (imm_val_r < src1) ? 1 : 0 |
+| 6'b100100 | SLTIU | ($unsigned(src1) < $unsigned(imm_val_r)) ? 1 : 0 |
+| 6'b100101 | SLTIU-alt | (src1 < imm_val_r) ? 1 : 0 (signed) |
+| 6'b100001 | LUI | (result not used; lui_control=1 bypasses ALU) |
+| 6'b100010 | JAL | (result not used; jump=1 triggers PC+4 path) |
+
+> XORI note: The control unit maps XORI to alu_control = 6'b001111. In alu.v, op 6'b001111 is implemented as src1 << imm_val_r (a shift), not XOR immediate. This is a discrepancy: the XORI instruction at the opcode level would execute incorrectly. However, XORI is not exercised in the test program, so this bug has not been triggered in simulation.
+
+
+--- MODULES.MD ---
+
+
+Module Reference
+
+> Auto-generated from source code. Every RTL module is documented below.
+
+---
+
+Table of Contents
+
+| Module | File | Role |
+|--------|------|------|
+| [instruction_fetch_unit](#instruction_fetch_unit) | instruction_fetch_unit.v | Program Counter |
+| [instruction_memory](#instruction_memory) | INSTRUCTION_MEMORY.v | 1 KB Instruction ROM |
+| [if_id_reg](#if_id_reg) | pipeline_regs.v | IF/ID Pipeline Register |
+| [control_unit](#control_unit) | control_unit.v | Instruction Decoder |
+| [register_file](#register_file) | register_file.v | 32×32 Integer Register File |
+| [imm_gen](#imm_gen) | imm_gen.v | Immediate Generator |
+| [csr_file](#csr_file) | csr_file.v | M-mode CSR Register File |
+| [id_ex_reg](#id_ex_reg) | pipeline_regs.v | ID/EX Pipeline Register |
+| [alu](#alu) | alu.v | 32-bit ALU |
+| [forwarding_unit](#forwarding_unit) | forwarding_unit.v | Data Forwarding Control |
+| [hazard_detection](#hazard_detection) | hazard_detection.v | Hazard Detection Unit |
+| [ex_mem_reg](#ex_mem_reg) | pipeline_regs.v | EX/MEM Pipeline Register |
+| [mem_wb_reg](#mem_wb_reg) | pipeline_regs.v | MEM/WB Pipeline Register |
+| [axi_lite_master](#axi_lite_master) | axi_lite_master.v | CPU–AXI Bridge |
+| [axi_lite_interconnect](#axi_lite_interconnect) | axi_lite_interconnect.v | AXI-Lite Address Decoder |
+| [axi_lite_sram](#axi_lite_sram) | axi_lite_sram.v | 1 KB SRAM Data Memory |
+| [uart_tx](#uart_tx) | uart_tx.v | UART 8N1 Transmitter |
+| [gpio](#gpio) | gpio.v | 8-bit GPIO Peripheral |
+| [top_riscv](#top_riscv) | top_riscv.v | CPU Core (pipeline interconnect + trap FSM) |
+| [top_soc](#top_soc) | top_soc.v | SoC Integration Shell |
+
+---
+
+instruction_fetch_unit
+
+File: [instruction_fetch_unit.v](../instruction_fetch_unit.v)  
+Stage: IF
+
+Purpose
+Implements the Program Counter (PC) register. Advances sequentially by 4 each clock cycle or redirects to a branch/trap target.
+
+Inputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| clk | 1 | System clock (positive-edge triggered) |
+| reset | 1 | Synchronous reset: PC ← 0 |
+| stall | 1 | Hold PC unchanged when asserted |
+| branch_taken | 1 | Load branch_target into PC |
+| branch_target | 32 | New PC value (branch/jump/trap/MRET destination) |
+
+Outputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| pc | 32 | Current program counter |
+
+Internal Logic
+
+
+if (reset)         pc ← 0
+else if (branch_taken) pc ← branch_target
+else if (!stall)   pc ← pc + 4
+// else: hold pc
+
+
+Timing Considerations
+- PC updates on positive clock edge.
+- branch_taken takes priority over stall.
+- The branch_target mux in top_riscv implements the priority: trap > MRET > branch/jump > PC+4.
+
+Design Decisions
+- Reset to 32'h0000_0000, matching the instruction memory layout.
+- Branch resolution in EX stage means branch_taken is combinationally derived in the same cycle the branch executes. The 2-cycle flush penalty is inherent.
+
+---
+
+instruction_memory
+
+File: [INSTRUCTION_MEMORY.v](../INSTRUCTION_MEMORY.v)  
+Stage: IF
+
+Purpose
+1 KB byte-addressable instruction ROM. Loaded from instruction.hex at simulation start using $readmemh.
+
+Inputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| clk | 1 | Present in port list but unused (asynchronous read) |
+| pc | 32 | Byte address of the instruction to fetch |
+| reset | 1 | Present in port list but unused |
+
+Outputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| instruction_code | 32 | Little-endian assembled instruction word |
+
+Internal Logic
+verilog
+assign instruction_code = {memory[pc+3], memory[pc+2], memory[pc+1], memory[pc]};
+
+Memory is organized as 1024 × 8-bit bytes. Four consecutive bytes starting at pc are assembled into a 32-bit little-endian word.
+
+Timing Considerations
+- Combinational (asynchronous) read: no pipeline wait state for instruction fetch.
+- clk and reset ports exist but are unused — an artifact of the original module template.
+
+Design Decisions
+- Harvard architecture: Instruction memory is physically separate from the AXI-connected data SRAM. There is no unified memory bus.
+- The 1024-byte limit constrains the maximum program size to 256 instructions (1024 / 4 = 256). The simulation test program currently uses 22 instructions.
+
+---
+
+if_id_reg
+
+File: [pipeline_regs.v](../pipeline_regs.v)  
+Stage: IF → ID boundary
+
+Purpose
+Latches the PC and fetched instruction at the IF/ID boundary.
+
+Inputs / Outputs
+
+| Port | Direction | Width | Description |
+|------|-----------|-------|-------------|
+| clk | in | 1 | Clock |
+| rst | in | 1 | Synchronous reset |
+| flush | in | 1 | Zero all outputs (insert NOP) |
+| stall | in | 1 | Hold all outputs |
+| pc_in / pc_out | in/out | 32 | PC |
+| instr_in / instr_out | in/out | 32 | Instruction |
+
+Internal Logic
+Priority: rst > ~stall && flush > ~stall (normal advance).
+
+Interaction
+- flush is OR'd with trap_flush and mret_flush in top_riscv.
+- stall is OR'd with mem_stall (AXI backpressure).
+
+---
+
+control_unit
+
+File: [control_unit.v](../control_unit.v)  
+Stage: ID
+
+Purpose
+Pure combinational decoder. Translates instruction fields into all pipeline control signals.
+
+Inputs
+
+| Port | Width | Source |
+|------|-------|--------|
+| reset | 1 | Global |
+| opcode | 7 | instruction_ID[6:0] |
+| funct3 | 3 | instruction_ID[14:12] |
+| funct7 | 7 | instruction_ID[31:25] |
+| csr_addr_field | 12 | instruction_ID[31:20] (for SYSTEM decode) |
+
+Outputs (all registered into ID/EX)
+
+| Port | Width | Description |
+|------|-------|-------------|
+| alu_control | 6 | ALU operation selector |
+| reg_write | 1 | Integer register write enable |
+| mem_to_reg | 1 | WB mux: select memory data |
+| lb | 1 | Load enable (triggers AXI read) |
+| sw | 1 | Store enable (triggers AXI write) |
+| lui_control | 1 | EX mux: bypass ALU, use immediate |
+| jump | 1 | JAL: rd = PC+4 |
+| beq_control | 1 | Branch if equal |
+| bneq_control | 1 | Branch if not equal |
+| bgeq_control | 1 | Branch if ≥ |
+| blt_control | 1 | Branch if < |
+| csr_en | 1 | Zicsr instruction active |
+| csr_op | 2 | CSR operation (01=WRITE, 10=SET, 11=CLEAR) |
+| csr_use_imm | 1 | Use rs1 field as 5-bit zimm |
+| mret_en | 1 | MRET instruction |
+| ecall_en | 1 | ECALL instruction |
+
+Internal Logic
+Single always @(*) block with defaults all at zero, followed by a case(opcode). See [docs/InstructionSet.md](InstructionSet.md) for full decoding table.
+
+Design Decisions
+- All defaults are NOP (zero), so any unrecognised opcode silently executes as a NOP rather than causing a simulation error.
+- reset input causes all signals to remain at default zeros, but the logic is effectively an else branch that is currently empty (reset is already captured by the default case).
+
+---
+
+register_file
+
+File: [register_file.v](../register_file.v)  
+Stage: ID (read) / WB (write)
+
+Purpose
+32 × 32-bit general-purpose integer register file. x0 is hardwired to 0. Includes a combinational WB→ID bypass to avoid a structural read-after-write hazard.
+
+Inputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| clk | 1 | |
+| rst | 1 | Zero all registers |
+| reg_write | 1 | Write enable |
+| read_reg_num1/2 | 5 | Source register addresses (rs1, rs2) |
+| write_reg_num | 5 | Destination register address (rd) |
+| write_data | 32 | Data to write |
+
+Outputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| read_data1/2 | 32 | Register values for rs1, rs2 |
+
+Internal Logic
+- Write: Registered on positive edge. Guard: write_reg_num != 5'b0.
+- Read: Combinational with WB bypass:
+  
+  read_data = (addr == 0) ? 0 :
+              (reg_write && addr == write_reg_num) ? write_data :
+              reg_mem[addr]
+  
+
+Timing Considerations
+- Write is synchronous (on clock edge).
+- Read is asynchronous (combinational).
+- The WB bypass removes the need for an additional pipeline cycle or forwarding path for the RF write-to-read case.
+
+---
+
+imm_gen
+
+File: [imm_gen.v](../imm_gen.v)  
+Stage: ID
+
+Purpose
+Sign-extends the instruction's immediate field to 32 bits. Supports all five RISC-V immediate encoding formats.
+
+Inputs / Outputs
+
+| Port | Direction | Width | Description |
+|------|-----------|-------|-------------|
+| instr | in | 32 | Full instruction word |
+| imm_val | out | 32 | Sign-extended immediate |
+
+Format Decoding
+
+| Opcode | Format | Bits Used | Usage |
+|--------|--------|-----------|-------|
+| 0010011, 0000011, 1100111 | I-type | instr[31:20] | ADDI, LOAD, JALR |
+| 0100011 | S-type | instr[31:25] \| instr[11:7] | STORE |
+| 1100011 | B-type | instr[31,7,30:25,11:8], bit[0]=0 | BRANCH |
+| 0110111, 0010111 | U-type | instr[31:12], lower 12 bits = 0 | LUI, AUIPC |
+| 1101111 | J-type | instr[31,19:12,20,30:21], bit[0]=0 | JAL |
+
+> Note: AUIPC (0x0010111) is included in the decoder for imm_gen but the control unit does not decode that opcode, so it effectively produces a NOP.
+
+---
+
+csr_file
+
+File: [csr_file.v](../csr_file.v)  
+Stage: ID (read), WB (write)
+
+Purpose
+Implements the Machine-mode CSR register file. Provides atomic read-before-write semantics for Zicsr instructions, handles trap injection (ECALL, timer interrupt) and MRET, and runs a 64-bit free-running cycle counter.
+
+Ports
+
+Read port (combinational — ID stage):
+| Port | Width | Description |
+|------|-------|-------------|
+| csr_raddr | 12 | Read address (instruction_ID[31:20]) |
+| csr_rdata | 32 | Old CSR value (forwarded to pipeline for rd WB) |
+
+Write port (registered — WB stage):
+| Port | Width | Description |
+|------|-------|-------------|
+| csr_waddr | 12 | Write address (csr_addr_WB) |
+| csr_wdata | 32 | New CSR value (computed in EX stage) |
+| csr_en | 1 | Write enable |
+
+Trap injection (from top_riscv trap FSM):
+| Port | Width | Description |
+|------|-------|-------------|
+| trap_en | 1 | 1-cycle pulse: save context, disable interrupts |
+| trap_epc | 32 | PC of trapping instruction |
+| trap_cause | 32 | Trap cause code (RISC-V format) |
+
+MRET:
+| Port | Width | Description |
+|------|-------|-------------|
+| mret_en | 1 | 1-cycle pulse: restore MIE, enable MRET |
+| mepc_out | 32 | Exception return address (direct register output) |
+
+Interrupt outputs:
+| Port | Width | Description |
+|------|-------|-------------|
+| timer_irq | 1 | Timer interrupt request (combinational) |
+| mstatus_mie | 1 | Current value of mstatus.MIE |
+| mie_mtie | 1 | Current value of mie.MTIE |
+| ext_irq | 1 | External IRQ input (passed through to mip; not yet wired to interrupt logic) |
+| mtvec_out | 32 | Trap vector address (direct register output for trap redirect) |
+
+Stored Registers
+
+| Register | Width | Reset | Notes |
+|----------|-------|-------|-------|
+| mstatus_reg | 32 | 0 | bit[3]=MIE, bit[7]=MPIE |
+| mie_reg | 32 | 0 | bit[7]=MTIE |
+| mtvec_reg | 32 | 0 | Direct-mode trap handler address |
+| mscratch_reg | 32 | 0 | Scratch for trap handler |
+| mepc_reg | 32 | 0 | Exception program counter |
+| mcause_reg | 32 | 0 | bit[31]=interrupt, [30:0]=cause |
+| mtimecmp_reg | 32 | 0 | Timer compare threshold |
+| mcycle_reg | 32 | 0 | Cycle counter low word |
+| mcycleh_reg | 32 | 0 | Cycle counter high word |
+
+Internal Logic
+
+Write priority (synchronous):
+
+trap_en  → mepc ← trap_epc; mcause ← trap_cause; mstatus.MPIE←MIE; MIE←0
+mret_en  → mstatus.MIE ← MPIE; mstatus.MPIE ← 1
+csr_en   → CSR[csr_waddr] ← csr_wdata
+
+
+Timer IRQ (combinational):
+
+timer_irq = (mcycle_reg >= mtimecmp_reg) && (mtimecmp_reg != 0)
+             && mie_reg[7] && mstatus_reg[3]
+
+
+mcycle counter: Increments every clock cycle unconditionally (even during stall). Wraps from 0xFFFF_FFFF to 0x0000_0000 with a carry-out to mcycleh_reg.
+
+Design Decisions
+- Two-port architecture: csr_raddr is driven by the ID stage; csr_waddr by the WB stage. This separation is critical — if a single address port were used, a non-CSR instruction in WB would corrupt the ID-stage read by presenting the wrong CSR address.
+- mtimecmp (0x321): This is a custom non-standard CSR address used as a software-programmable timer threshold. It is not the standard RISC-V CLINT interface.
+
+---
+
+id_ex_reg
+
+File: [pipeline_regs.v](../pipeline_regs.v)  
+Stage: ID → EX boundary
+
+Purpose
+Latches all decoded control signals, register data, immediate, PC, and CSR fields at the ID/EX boundary.
+
+Key Behaviour
+- Flush: Zeroes all fields (NOP bubble) — triggered on branch taken, trap, or MRET.
+- Stall: Holds all fields unchanged — triggered on load-use or AXI stall.
+
+---
+
+alu
+
+File: [alu.v](../alu.v)  
+Stage: EX
+
+Purpose
+Performs all 32-bit arithmetic, logical, shift, and comparison operations required by RV32I.
+
+Inputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| src1 | 32 | First operand (forwarded rs1) |
+| src2 | 32 | Second operand (forwarded rs2 or branch comparand) |
+| alu_control | 6 | Operation selector |
+| imm_val_r | 32 | Immediate value (for I-type operations) |
+| shamt | 5 | rs2_EX[4:0] (used for SLLI immediate amount) |
+
+Outputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| result | 32 | Computation result |
+
+Internal Logic
+Single always @(*) case statement on alu_control. See [docs/InstructionSet.md](InstructionSet.md) for the full opcode table.
+
+Design Decisions
+- The ALU uses a 6-bit control code rather than the standard 4-bit ALUOp used in many textbook implementations. This allows all operations to be directly encoded without a secondary decoder.
+- Immediate operations take their second operand from imm_val_r, not src2. This means the forwarding mux on src2 (for read_data2) is not used for I-type ALU instructions.
+- Known bug: XORI (control unit maps it to 6'b001111) is implemented in the ALU as src1 << imm_val_r (left shift), not XOR-immediate. XORI is unexercised in simulation.
+
+---
+
+forwarding_unit
+
+File: [forwarding_unit.v](../forwarding_unit.v)  
+Stage: EX (combinational)
+
+Purpose
+Detects RAW data hazards that can be resolved by forwarding and generates the forwarding mux select signals.
+
+Inputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| id_ex_rs1 | 5 | rs1 of instruction currently in EX |
+| id_ex_rs2 | 5 | rs2 of instruction currently in EX |
+| ex_mem_rd | 5 | rd of instruction in MEM |
+| ex_mem_reg_write | 1 | MEM instruction writes a register |
+| mem_wb_rd | 5 | rd of instruction in WB |
+| mem_wb_reg_write | 1 | WB instruction writes a register |
+
+Outputs
+
+| Port | Width | Encoding |
+|------|-------|---------|
+| forward_a | 2 | 00=RF, 01=EX/MEM, 10=MEM/WB |
+| forward_b | 2 | Same |
+
+Internal Logic
+Combinational priority mux: EX/MEM forwarding takes priority over MEM/WB when both would match.
+
+---
+
+hazard_detection
+
+File: [hazard_detection.v](../hazard_detection.v)  
+Stage: ID/EX boundary (combinational)
+
+Purpose
+Detects two hazard conditions:
+1. Load-use RAW: A load instruction in EX followed immediately by a dependent instruction in ID.
+2. Control hazard: Branch or jump taken (always flush).
+
+Inputs
+
+| Port | Width | Description |
+|------|-------|-------------|
+| if_id_rs1/rs2 | 5 | Source registers of instruction in ID |
+| id_ex_rd | 5 | Destination register of instruction in EX |
+| id_ex_lb | 1 | Load enable of instruction in EX |
+| branch_taken | 1 | Branch resolved as taken |
+| jump_taken | 1 | JAL instruction (always taken) |
+
+Outputs
+
+| Port | Description |
+|------|-------------|
+| pc_stall | Hold PC |
+| if_id_stall | Hold IF/ID register |
+| if_id_flush | Flush IF/ID register |
+| id_ex_flush | Flush ID/EX register (insert NOP) |
+
+Internal Logic
+
+Branch taken → if_id_flush=1, id_ex_flush=1
+Load-use     → pc_stall=1, if_id_stall=1, id_ex_flush=1
+
+These are mutually exclusive in the else if chain.
+
+---
+
+ex_mem_reg
+
+File: [pipeline_regs.v](../pipeline_regs.v)  
+Stage: EX → MEM boundary
+
+Purpose
+Latches ALU result, store data, destination register, and all control signals at the EX/MEM boundary. Does not have a flush input (EX/MEM is flushed by the global stall preventing advance rather than explicit flush). Phase 5 CSR signals are included.
+
+---
+
+mem_wb_reg
+
+File: [pipeline_regs.v](../pipeline_regs.v)  
+Stage: MEM → WB boundary
+
+Purpose
+Latches memory read data, ALU result, destination register, and all WB control signals at the MEM/WB boundary. Phase 5 CSR signals (wdata, rdata, addr, mret_en) are included for the WB-stage CSR write.
+
+---
+
+axi_lite_master
+
+File: [axi_lite_master.v](../axi_lite_master.v)
+
+Purpose
+Translates the CPU's simple load/store signals (mem_addr, mem_sw, mem_lb) into AXI-Lite 4 bus transactions. Acts as the AXI master on the SoC bus.
+
+Internal State Machine
+
+
+States: IDLE → WR_ADDR_DATA → WR_RESP → DONE → IDLE
+        IDLE → RD_ADDR      → RD_DATA  → DONE → IDLE
+
+
+| State | Description |
+|-------|-------------|
+| IDLE | Waiting for mem_sw or mem_lb |
+| WR_ADDR_DATA | Drive AW + W simultaneously; track independent handshakes |
+| WR_RESP | Wait for write response (bvalid) |
+| RD_ADDR | Drive AR channel |
+| RD_DATA | Wait for read data (rvalid), latch into latched_rdata |
+| DONE | Expose read data for one cycle; transition to IDLE |
+
+Stall Logic
+
+mem_stall = (mem_sw || mem_lb) && (state != DONE)
+
+The pipeline is frozen globally while a transaction is in progress.
+
+Design Decisions
+- wstrb = 4'b1111 always — only full 32-bit word writes are supported.
+- AW and W channels are driven simultaneously to simplify the master; aw_done and w_done flags track independent handshake completion.
+- The DONE state is a single-cycle "data valid" window during which mem_rd_data carries valid read data.
+
+---
+
+axi_lite_interconnect
+
+File: [axi_lite_interconnect.v](../axi_lite_interconnect.v)
+
+Purpose
+Combinational 1-master / 3-slave AXI-Lite address decoder and signal router.
+
+Address Map
+
+| bits[31:16] of address | Slave | Peripheral |
+|------------------------|-------|-----------|
+| 16'h0000 | Slave 0 (m0) | SRAM |
+| 16'h0001 | Slave 1 (m1) | UART TX |
+| 16'h0002 | Slave 2 (m2) | GPIO |
+
+> Note: Bits[15:0] are passed through unchanged; each peripheral interprets its own offset bits.
+
+Design Decisions
+- No arbitration (single master, no starvation issues).
+- Write response bvalid is OR'd from all slaves; assumes only one slave responds per transaction (enforced by the address decode).
+- All slave ports receive the full address (not offset-stripped); peripherals internally use addr[7:0] for register offset decoding.
+
+---
+
+axi_lite_sram
+
+File: [axi_lite_sram.v](../axi_lite_sram.v)
+
+Purpose
+256-word (1 KB) synchronous SRAM data memory. AXI-Lite slave.
+
+Internal Storage
+
+reg [31:0] ram [0:255]
+
+Word-addressed: ram[addr[9:2]].
+
+Write Logic
+Triggered when both AW and W handshakes complete. Write response (bvalid) is generated immediately. wstrb is accepted in the interface but not used for byte-enables — the full 32-bit word is always written.
+
+Read Logic
+Triggered on AR handshake. Data is returned in the same clock cycle that arready is asserted; rvalid follows one cycle later.
+
+Design Decisions
+- wstrb is ignored — only full-word writes are supported. This is consistent with the AXI master always driving wstrb = 4'b1111.
+
+---
+
+uart_tx
+
+File: [uart_tx.v](../uart_tx.v)  
+Parameter: CLKS_PER_BIT = 5208 (default for 50 MHz / 9600 baud); instantiated with 10 in testbench for speed.
+
+Purpose
+UART 8N1 serial transmitter. AXI-Lite slave with two register offsets:
+
+| Offset | Access | Register | Description |
+|--------|--------|----------|-------------|
+| 0x00 | Write | TX_DATA | Write an 8-bit character to transmit |
+| 0x04 | Read | STATUS | bit[0] = tx_busy |
+
+UART State Machine
+
+
+IDLE → START → DATA (bits 0–7) → STOP → IDLE
+
+
+- IDLE: tx_pin = 1 (line idle high)
+- START: tx_pin = 0 for CLKS_PER_BIT clocks
+- DATA: Transmit tx_shift_reg[bit_idx] LSB-first for CLKS_PER_BIT clocks each
+- STOP: tx_pin = 1 for CLKS_PER_BIT clocks
+
+Design Decisions
+- Transmit-only; no RX path.
+- A write to TX_DATA while tx_busy = 1 is silently dropped.
+- tx_shift_reg is exposed as a testbench probe for verification (dut.uart.tx_shift_reg).
+
+---
+
+gpio
+
+File: [gpio.v](../gpio.v)
+
+Purpose
+8-bit GPIO peripheral. AXI-Lite slave. Supports output drive and input sampling.
+
+| Offset | Access | Register | Description |
+|--------|--------|----------|-------------|
+| 0x00 | Write | GPIO_OUT | Sets gpio_out[7:0] |
+| 0x00 | Read | GPIO_OUT | Returns current output value |
+| 0x04 | Read | GPIO_IN | Returns gpio_in[7:0] (external pins) |
+
+Design Decisions
+- gpio_out is a registered output, updated on the AXI write handshake.
+- gpio_in is sampled combinationally at read time (no synchronizer — potential metastability in real hardware, acceptable for simulation).
+
+---
+
+top_riscv
+
+File: [top_riscv.v](../top_riscv.v)
+
+Purpose
+CPU core top-level. Instantiates and interconnects all pipeline stages, forwarding/hazard units, CSR file, and trap FSM. Also implements the PC mux priority logic.
+
+PC Mux Priority
+
+pc_next_override = trap_flush  ? mtvec_out_wire   :   // highest priority
+                   mret_flush  ? mepc_out_wire    :
+                   branch_taken_EX ? branch_target_EX :
+                   32'b0           // (stall case; IFU holds PC)
+
+
+Trap FSM
+
+trap_pending = timer_irq | ecall_in_EX
+trap_flush   = trap_pending & ~mem_stall   // one-cycle pulse
+trap_cause   = timer_irq ? 32'h8000_0007 : 32'h0000_000B
+trap_epc     = pc_EX
+mret_flush   = mret_en_WB & ~mem_stall
+
+
+All four pipeline registers are flushed when trap_flush or mret_flush fires, by OR-ing them into the existing flush inputs.
+
+---
+
+top_soc
+
+File: [top_soc.v](../top_soc.v)
+
+Purpose
+SoC integration module. Wires together top_riscv, axi_lite_master, axi_lite_interconnect, axi_lite_sram, uart_tx, and gpio.
+
+Design Decisions
+- uart_tx is instantiated with CLKS_PER_BIT = 10 (not the 50 MHz / 9600 baud default). This is appropriate for simulation but would need to be changed for real hardware.
+- ext_irq is a top-level input that flows through to the CPU; the testbench ties it to 1'b0.
+
+
+--- PERFORMANCE.MD ---
+
+
+Performance Analysis
+
+> Disclaimer: This analysis is derived by inspection of the RTL source code. No synthesis, place-and-route, or gate-level simulation has been performed. All area and timing figures are estimates. Assumptions are stated explicitly.
+
+---
+
+1. CPI (Cycles Per Instruction)
+
+Ideal CPI
+In a stall-free, hazard-free execution, the pipeline issues one instruction per cycle:
+
+
+Ideal CPI = 1.0
+
+
+Penalties
+
+| Event | Cycles Added | Frequency (estimated) |
+|-------|-------------|----------------------|
+| Data hazard (EX→EX, MEM→EX) | 0 (forwarding) | ~30% of instructions in typical code |
+| Load-use stall | +1 | ~10% of instructions (1 in 10 is LW followed by dependent) |
+| Branch/Jump taken | +2 | ~15% of instructions (typical branch rate) |
+| AXI memory transaction | +4 (read or write) | On every LW/SW |
+
+CPI Formula (simplified)
+
+
+CPI ≈ 1.0 + (0.10 × 1) + (0.15 × 2) + (f_mem × 4)
+
+
+Where f_mem is the fraction of instructions that are memory-mapped LW/SW.
+
+Test Program CPI
+
+From the 22-instruction test program:
+
+| Instructions | Count |
+|--------------|-------|
+| Total instructions | 22 |
+| Load-use stall penalties | 1 (lw x6 → add x7) |
+| AXI stalls (SW/LW) | 6 × ~4 cycles = 24 |
+| Branch/jump penalties | 1 (jal x0,0 at end; halts in infinite loop) |
+
+
+Effective cycles ≈ 22 (pipeline) + 1 (load-use) + 24 (AXI) + 2 (branch/halt)
+                 ≈ 49 cycles to dispatch all instructions
+Effective CPI ≈ 49 / 22 ≈ 2.2
+
+
+> The dominant penalty is the AXI bus latency. Each memory-mapped store or load adds ~4 cycles of stall. This is expected for an educational AXI-Lite implementation without caching.
+
+---
+
+2. Pipeline Latency
+
+First-Instruction Latency (Reset to First WB)
+
+
+After reset de-asserts:
+Cycle 1: First instruction enters IF
+Cycle 2: ID
+Cycle 3: EX
+Cycle 4: MEM
+Cycle 5: WB (first register written)
+
+Latency = 5 cycles (one full pipeline fill-time).
+
+Branch Misprediction Recovery
+
+The design uses an always-flush strategy — no branch prediction. On a taken branch:
+
+
+Branch in EX → flush IF and ID stages
+Next instruction from branch target enters IF on cycle N+1
+Result reaches WB on cycle N+5
+
+Recovery latency: 2 cycles penalty on every taken branch.
+
+Trap Entry Latency
+
+
+ECALL/IRQ detected in EX (cycle N)
+→ All 4 pipeline stages flushed
+→ First handler instruction enters IF at cycle N+1
+→ Handler instruction reaches EX at cycle N+3
+
+Trap entry latency: 4 cycles (4 flushed pipeline stages + 1 cycle for new PC to take effect).
+
+MRET Return Latency
+
+Identical to trap entry: MRET is detected in WB, flushes all 4 stages, and redirects to mepc.
+
+---
+
+3. Throughput
+
+Peak Throughput (Ideal)
+
+With no stalls and no branches:
+
+Peak throughput = 1 instruction / clock cycle
+
+
+At 50 MHz (as implied by uart_tx CLKS_PER_BIT = 5208 and 9600 baud default):
+
+Peak throughput = 50 × 10⁶ instructions/second = 50 MIPS (ideal)
+
+
+Effective Throughput (Test Program)
+
+
+Effective throughput ≈ 50 MHz / 2.2 CPI ≈ 22.7 MIPS
+
+
+This drops significantly if the program is memory-intensive (many AXI transactions).
+
+---
+
+4. Critical Path Analysis (Estimated)
+
+Assumption: Synthesis to a generic 7-series FPGA technology (e.g., Artix-7) or 28 nm ASIC standard cell library. No actual synthesis has been run.
+
+Likely Critical Path Candidates
+
+| Path | Logic Depth (estimated) |
+|------|------------------------|
+| IF → PC mux (trap/branch/normal) → IFU → IMEM | 1 MUX + ROM read |
+| ID → imm_gen + register read → ID/EX FF | Combinational; short |
+| EX → forwarding mux → ALU → branch compare → branch_taken | Likely critical path |
+| EX → CSR wdata mux (SET/CLEAR involves 2 levels of logic) | Moderate |
+| MEM → AXI master FSM transitions | Sequential; pipelined |
+| WB → write_data mux (3-way) → register file write | Short |
+
+Critical Path Detail: EX Stage
+
+
+[Forwarding mux (2 levels)] → [ALU input]
+→ [ALU operation (up to 32-bit adder or comparator)]
+→ [branch_taken combinational evaluation]
+→ [branch_target computation (PC + imm)]
+→ [EX/MEM pipeline register setup time]
+
+
+The 32-bit adder in the ALU (ADD/ADDI/address computation) sets the minimum EX stage cycle time. For an FPGA LUT implementation, a 32-bit ripple-carry adder is typically 5–8 ns; with carry-lookahead (synthesis auto-insertion), 2–3 ns.
+
+Estimated maximum frequency:
+
+| Technology | Estimated Fmax |
+|------------|---------------|
+| Artix-7 FPGA (-1 speed grade) | ~100–150 MHz |
+| Zynq-7000 (-1 speed grade) | ~150–200 MHz |
+| 28 nm ASIC typical | ~400–600 MHz |
+
+> These are rough estimates. Actual synthesis would be required for accurate figures.
+
+---
+
+5. Resource Usage (Estimated)
+
+FPGA Resource Estimate (Artix-7 equivalent)
+
+Assumption: No DSP blocks used (all arithmetic is in fabric). No BRAM used (all memory inferred from registers/LUTs).
+
+| Resource | Estimated Usage |
+|----------|----------------|
+| LUTs (Logic) | ~1,500 – 2,500 |
+| Flip-Flops | ~800 – 1,200 |
+| BRAM (36K) | 0 (memory is inferred as distributed RAM) |
+| DSP48 | 0 |
+| I/O Pins | 20 (clk, reset, uart_tx, gpio_out[7:0], gpio_in[7:0], ext_irq) |
+
+Breakdown by module (rough LUT estimate):
+
+| Module | LUTs (approx) |
+|--------|--------------|
+| ALU (32-bit, ~24 operations) | 300–500 |
+| Control unit (combinational decoder) | 100–150 |
+| Register file (32 × 32-bit, distributed) | 400–600 |
+| Pipeline registers (4 × ~100 bits each) | 150–250 |
+| CSR file (11 × 32-bit registers + logic) | 200–350 |
+| Forwarding unit | 20–40 |
+| Hazard detection | 10–20 |
+| AXI master FSM | 30–50 |
+| AXI interconnect | 30–50 |
+| SRAM (256 × 32-bit, distributed) | 200–300 |
+| UART TX | 50–80 |
+| GPIO | 20–30 |
+| Total | ~1,510 – 2,420 |
+
+ASIC Estimate (28 nm, typical standard cell)
+
+| Metric | Estimate |
+|--------|---------|
+| Core area | ~0.05 – 0.1 mm² |
+| Power @ 100 MHz | ~1 – 5 mW (dynamic, excluding memory) |
+
+---
+
+6. Memory Bandwidth
+
+Instruction Memory
+- Access type: Combinational (zero-cycle read)
+- Width: 32 bits / cycle
+- Bandwidth: 1 instruction word / clock cycle = 4 bytes / cycle = 200 MB/s @ 50 MHz
+
+Data Memory (AXI SRAM)
+- Read latency: ~4 cycles per transaction
+- Write latency: ~4 cycles per transaction
+- Effective bandwidth: 4 bytes / 4 cycles = 1 byte/cycle = 50 MB/s @ 50 MHz
+
+CSR File
+- Read: 1 cycle (combinational)
+- Write: 1 cycle (registered)
+- Effective bandwidth: 1 CSR / cycle (no bus overhead)
+
+---
+
+7. Pipeline Efficiency
+
+
+Pipeline efficiency = Ideal CPI / Effective CPI
+                    = 1.0 / 2.2
+                    ≈ 45%
+
+
+The primary efficiency loss is AXI bus latency on every memory-mapped I/O operation. A data cache with hit rate ≥ 90% would push efficiency above 80%.
+
+---
+
+8. Comparison to Academic Baseline
+
+| Metric | This Design | RISC-V Textbook (Patterson & Hennessy) |
+|--------|-------------|--------------------------------------|
+| Pipeline depth | 5 stages | 5 stages |
+| Branch strategy | Always flush (2-cycle penalty) | Assume not-taken + flush |
+| Forwarding | EX→EX, MEM→EX | EX→EX, MEM→EX |
+| Load penalty | 1 cycle stall | 1 cycle stall |
+| Memory latency | 4 cycles (AXI) | 1 cycle (ideal) |
+| CSR support | Yes (Zicsr + M-mode) | No |
+| Peripheral bus | AXI-Lite | No |
+
+
+--- PIPELINE.MD ---
+
+
+Pipeline Reference — RV32I 5-Stage Pipeline
+
+Overview
+
+The processor implements a classic 5-stage in-order pipeline:
+
+
+Stage: ┌──────┐   ┌──────┐   ┌──────┐   ┌──────┐   ┌──────┐
+       │  IF  │ → │  ID  │ → │  EX  │ → │ MEM  │ → │  WB  │
+       └──────┘   └──────┘   └──────┘   └──────┘   └──────┘
+       ifu+imem   cu+rf+ig   alu+fwd    axi-master  rf+csr
+                  +csr_read  +haz
+
+
+Pipeline registers between stages:
+
+
+IF →[IF/ID]→ ID →[ID/EX]→ EX →[EX/MEM]→ MEM →[MEM/WB]→ WB
+
+
+---
+
+Stage 1 — Instruction Fetch (IF)
+
+Modules Involved
+- [instruction_fetch_unit](../instruction_fetch_unit.v) — Program Counter
+- [instruction_memory](../INSTRUCTION_MEMORY.v) — 1 KB ROM
+
+Inputs
+
+| Signal | Source | Description |
+|--------|--------|-------------|
+| clk | Global | Clock |
+| reset | Global | Synchronous reset → PC = 0 |
+| stall | Hazard unit \| AXI stall | Hold PC when set |
+| branch_taken | EX stage / Trap FSM | Redirect PC |
+| branch_target | EX stage / Trap FSM | New PC value |
+
+Operations
+
+1. On each rising edge (no stall, no reset, no branch): PC ← PC + 4
+2. On branch_taken: PC ← branch_target (overrides PC+4)
+3. On stall: PC held unchanged
+4. instruction_code = {mem[PC+3], mem[PC+2], mem[PC+1], mem[PC]} — little-endian assembly
+
+Outputs
+
+| Signal | Destination | Description |
+|--------|-------------|-------------|
+| pc_IF | IF/ID register | Current PC |
+| instruction_IF | IF/ID register | Fetched instruction |
+
+Control Signals
+
+| Signal | Effect |
+|--------|--------|
+| combined_pc_stall = stall_pc \| mem_stall | Freezes the PC |
+| take_override | Mux: use pc_next_override instead of PC+4 |
+| pc_next_override | Priority mux: trap\_pc > mret\_pc > branch\_target |
+
+Pipeline Register: IF/ID
+
+
+┌─────────────────────────────┐
+│ if_id_reg                   │
+├─────────────┬───────────────┤
+│ pc_out      │ 32-bit PC     │
+│ instr_out   │ 32-bit instr  │
+└─────────────┴───────────────┘
+Flush  → zeroes both fields (inserts NOP bubble)
+Stall  → holds both fields unchanged
+
+
+Flush sources: if_id_flush (branch or load-use) OR trap_flush OR mret_flush
+
+---
+
+Stage 2 — Instruction Decode (ID)
+
+Modules Involved
+- [control_unit](../control_unit.v) — Combinational opcode decoder
+- [register_file](../register_file.v) — 32 × 32-bit register bank
+- [imm_gen](../imm_gen.v) — Immediate sign-extender
+- [csr_file](../csr_file.v) — CSR combinational read port
+
+Inputs
+
+| Signal | Source | Description |
+|--------|--------|-------------|
+| instruction_ID | IF/ID register | Full 32-bit instruction |
+| pc_ID | IF/ID register | PC of this instruction |
+| write_data_WB | WB stage | Forwarded write-back data (for RF bypass) |
+| reg_write_WB | MEM/WB register | Write enable |
+| rd_WB | MEM/WB register | Destination register address |
+
+Operations
+
+1. Decode: control_unit inspects opcode[6:0], funct3[2:0], funct7[6:0], and instr[31:20] (CSR address) to produce all control signals.
+2. Register read: register_file reads rs1 = instr[19:15] and rs2 = instr[24:20] combinationally. Internal WB→ID bypass: if the register currently being written matches the read address, write_data_WB is returned immediately.
+3. Immediate generation: imm_gen decodes the instruction format and sign-extends the immediate to 32 bits.
+4. CSR read: csr_file combinationally reads the CSR at address instr[31:20] (csr_raddr) and outputs csr_rdata_ID. This is the "old value" that will be written to rd in WB for CSR instructions.
+
+Outputs
+
+All outputs are registered into the ID/EX pipeline register at the next clock edge.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| alu_control_ID | 6 | ALU operation encoding |
+| reg_write_ID | 1 | |
+| mem_to_reg_ID | 1 | |
+| lb_ID | 1 | Load enable |
+| sw_ID | 1 | Store enable |
+| jump_ID | 1 | |
+| lui_control_ID | 1 | |
+| beq/bneq/blt/bgeq_ID | 1 each | Branch controls |
+| csr_en_ID | 1 | CSR active |
+| csr_op_ID | 2 | WRITE/SET/CLEAR |
+| csr_addr_ID | 12 | instr[31:20] |
+| csr_use_imm_ID | 1 | Use rs1 field as 5-bit zimm |
+| csr_rdata_ID | 32 | Old CSR value |
+| mret_en_ID | 1 | MRET |
+| ecall_en_ID | 1 | ECALL |
+| read_data1/2_ID | 32 | Register file reads |
+| imm_val_ID | 32 | Sign-extended immediate |
+| rs1/rs2/rd_ID | 5 | Register specifiers |
+| pc_ID | 32 | PC pass-through |
+
+Control Signals
+
+| Signal | Value | Meaning |
+|--------|-------|---------|
+| reg_write | 1 | R-type, I-type, LW, LUI, JAL, CSR |
+| mem_to_reg | 1 | LW: WB mux selects memory data |
+| lb | 1 | LW: triggers AXI read transaction |
+| sw | 1 | SW: triggers AXI write transaction |
+| lui_control | 1 | EX mux: bypass ALU result, use immediate |
+| jump | 1 | JAL: rd = PC+4; branch to PC+imm |
+
+Register File Internal Bypass
+
+The register file implements a combinational WB→ID forward:
+
+verilog
+assign read_data1 = (read_reg_num1 == 5'b0)                    ? 32'b0 :
+                    (reg_write && read_reg_num1 == write_reg_num) ? write_data :
+                    reg_mem[read_reg_num1];
+
+
+This prevents a read-after-write hazard that would otherwise occur in the ID stage when the WB stage is writing to the same register.
+
+---
+
+Stage 3 — Execute (EX)
+
+Modules Involved
+- [alu](../alu.v) — 32-bit arithmetic/logic unit
+- [forwarding_unit](../forwarding_unit.v) — Data forwarding mux control
+- [hazard_detection](../hazard_detection.v) — Load-use and branch hazard detection
+
+Inputs
+
+All from the ID/EX pipeline register, plus forwarding paths from EX/MEM and MEM/WB.
+
+Operations
+
+1. Forwarding mux (rs1 / src1):
+   
+   forward_a == 2'b01 → src1 = alu_result_MEM   (EX→EX forward)
+   forward_a == 2'b10 → src1 = write_data_WB     (MEM→EX forward)
+   else               → src1 = read_data1_EX      (from register file)
+   
+
+2. Forwarding mux (rs2 / src2):  Same logic for forward_b.
+
+3. CSR write value computation:
+   
+   csr_src_EX  = csr_use_imm_EX ? {27'b0, rs1_EX} : alu_src1 (forwarded)
+   csr_wdata_EX:
+     WRITE (01) = csr_src_EX
+     SET   (10) = csr_rdata_EX | csr_src_EX
+     CLEAR (11) = csr_rdata_EX & ~csr_src_EX
+   
+
+4. ALU operation: see [docs/InstructionSet.md](InstructionSet.md) for full encoding table.
+
+5. Branch / Jump resolution:
+   
+   branch_taken_EX = beq | bneq | bge | blt | jump_EX
+   branch_target_EX = pc_EX + imm_val_EX
+   
+   For JAL: ex_result_final = pc_EX + 4 (return address stored to rd).
+   For LUI: ex_result_final = imm_val_EX (ALU bypassed).
+
+6. Trap detection:
+   
+   trap_pending = timer_irq | ecall_in_EX
+   trap_flush   = trap_pending & ~mem_stall
+   
+
+Outputs to EX/MEM Register
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| alu_result_MEM | 32 | ALU result / effective address |
+| write_data_MEM | 32 | rs2 forwarded value (store data) |
+| rd_MEM | 5 | Destination register |
+| reg_write_MEM | 1 | |
+| mem_to_reg_MEM | 1 | |
+| lb_MEM / sw_MEM | 1 | Memory operation enables |
+| csr_en/op/addr/wdata/rdata_MEM | varies | CSR pass-through |
+| mret_en_MEM | 1 | |
+
+Branch Resolution Timing Diagram
+
+
+Cycle:    1     2     3     4     5
+Instr A:  IF    ID    EX ←— branch_taken resolved here
+Instr B:  IF    ID   (flushed by if_id_flush)
+Instr C:        IF   (flushed by id_ex_flush implies NOP bubble in EX)
+Target:               IF    ID    EX    ...
+
+
+Branch penalty: 2 cycles (instructions in IF and ID are flushed).
+
+---
+
+Stage 4 — Memory Access (MEM)
+
+Modules Involved
+- [axi_lite_master](../axi_lite_master.v) — CPU-to-AXI bridge (external to pipeline)
+
+Operations
+
+The MEM stage is "transparent" inside the pipeline — it passes alu_result_MEM directly to the AXI master as mem_addr, and write_data_MEM as mem_wr_data. The pipeline registers mem_sw and mem_lb as control signals.
+
+- If mem_sw = 1: AXI write transaction initiated (IDLE → WR\_ADDR\_DATA → WR\_RESP → DONE)
+- If mem_lb = 1: AXI read transaction initiated (IDLE → RD\_ADDR → RD\_DATA → DONE)
+- Otherwise: no transaction, mem_stall = 0
+
+While a transaction is in progress, mem_stall = 1, freezing all pipeline registers except EX/MEM (which does not have an independent stall override). This is a global pipeline stall.
+
+AXI Master State Machine
+
+
+         mem_sw──►WR_ADDR_DATA──►WR_RESP──►DONE──►IDLE
+IDLE─◄──                                              │
+         mem_lb──►RD_ADDR──────►RD_DATA───►DONE──►IDLE
+
+
+States:
+| State | Duration | Action |
+|-------|----------|--------|
+| IDLE (0) | 1 cycle | Detect transaction type |
+| WR_ADDR_DATA (1) | Until AW+W accepted | Drive awvalid, wvalid, awaddr, wdata, wstrb=4'b1111 |
+| WR_RESP (2) | Until bvalid | Assert bready, wait for slave response |
+| RD_ADDR (3) | Until arready | Drive arvalid, araddr |
+| RD_DATA (4) | Until rvalid | Assert rready, latch rdata |
+| DONE (5) | 1 cycle | Release mem_rd_data, return to IDLE |
+
+Minimum latency: Write = 4 cycles; Read = 4 cycles (with no-wait-state slave).
+
+Inputs
+
+| Signal | Source | Description |
+|--------|--------|-------------|
+| alu_result_MEM | EX/MEM register | Memory address |
+| write_data_MEM | EX/MEM register | Data to write |
+| sw_MEM | EX/MEM register | Store enable |
+| lb_MEM | EX/MEM register | Load enable |
+| mem_rd_data | AXI master | Data returned from slave |
+| mem_stall | AXI master | Backpressure signal |
+
+Outputs to MEM/WB Register
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| mem_data_out_WB | 32 | Loaded data (from AXI) |
+| alu_result_WB | 32 | Pass-through ALU result (for non-load path) |
+| reg_write_WB | 1 | |
+| mem_to_reg_WB | 1 | |
+| rd_WB | 5 | |
+| csr_en/addr/wdata/rdata_WB | varies | Phase 5 CSR |
+| mret_en_WB | 1 | Phase 5 |
+
+---
+
+Stage 5 — Write-Back (WB)
+
+Modules Involved
+- [register_file](../register_file.v) — Write port
+- [csr_file](../csr_file.v) — Write port (Phase 5)
+
+Operations
+
+1. WB mux selects data to write to the integer register file:
+   
+   write_data_WB = mem_to_reg_WB ? mem_data_out_WB :   // Load result
+                   csr_en_WB     ? csr_rdata_WB    :   // Old CSR value (Zicsr)
+                                   alu_result_WB;       // ALU result (R/I/LUI/JAL)
+   
+
+2. Register file write: reg_mem[rd_WB] ← write_data_WB if reg_write_WB = 1 and rd_WB ≠ 0.
+
+3. CSR file write (Phase 5): CSR[csr_waddr_WB] ← csr_wdata_WB if csr_en_WB = 1, subject to priority:
+   - trap_flush overrides all — saves mepc, mcause, clears MIE
+   - mret_flush overrides CSR instruction — restores MIE from MPIE
+   - csr_en_WB performs normal instruction write
+
+4. MRET detection: When mret_en_WB = 1, mret_flush pulses, flushing all pipeline registers and redirecting PC to mepc.
+
+Inputs
+
+| Signal | Source | Description |
+|--------|--------|-------------|
+| mem_data_out_WB | MEM/WB register | Loaded data from memory |
+| alu_result_WB | MEM/WB register | ALU result |
+| csr_rdata_WB | MEM/WB register | Old CSR value (for rd) |
+| csr_wdata_WB | MEM/WB register | New CSR value (to write) |
+| csr_addr_WB | MEM/WB register | CSR address |
+| csr_en_WB | MEM/WB register | CSR write enable |
+| mret_en_WB | MEM/WB register | MRET trigger |
+| reg_write_WB | MEM/WB register | Integer RF write enable |
+| mem_to_reg_WB | MEM/WB register | Load path select |
+| rd_WB | MEM/WB register | Destination register |
+
+---
+
+Complete Timing Diagram — lw x6, 0(x5) followed by add x7, x6, x1
+
+
+Cycle:     1    2    3    4    5    6    7    8
+           ─────────────────────────────────────────
+LW:        IF   ID   EX   MEM  MEM  MEM  MEM  WB
+                          ─── AXI stall (4 cycles) ───
+
+ADD:        ·   IF   ID   STALL────────────────── ID   EX   MEM  WB
+                     ↑ load-use stall detected      ↑ resumed
+                     (id_ex_flush inserts NOP)
+
+
+Load-use stall: 1 additional cycle inserted between LW (EX) and the dependent instruction (ID).
+AXI stall: The memory transaction adds 4 cycles to the effective LW latency; all pipeline stages are frozen during this time.
+
+---
+
+Trap Handling Flow
+
+
+Normal execution:
+Cycle N:    ECALL in EX stage
+            → trap_flush = 1 (one pulse)
+            → IF/ID, ID/EX, EX/MEM, MEM/WB all flushed (NOPs inserted)
+            → PC ← mtvec
+
+Cycle N+1:  First instruction of trap handler at PC = mtvec is fetched
+            CSR file has mepc = pc_EX (address of ECALL), mcause = 0xB (ECALL)
+            MIE cleared (interrupts disabled during handler)
+
+...handler runs...
+
+MRET:
+Cycle M:    MRET in WB stage
+            → mret_flush = 1 (one pulse)
+            → All pipeline stages flushed
+            → PC ← mepc
+            → MIE restored from MPIE
+
+
+
+--- VERIFICATION.MD ---
+
+
+Verification Reference
+
+1. Testbench Structure
+
+File: [testbench/tb_top.sv](../testbench/tb_top.sv)  
+Language: SystemVerilog  
+Simulator: Icarus Verilog (with -gsystem-verilog flag)
+
+Design Under Test
+
+The testbench instantiates top_soc (the full SoC), not just the CPU core. This provides end-to-end verification of:
+- Integer pipeline (register file, ALU, hazards, forwarding)
+- Memory system (AXI-Lite master + interconnect + SRAM)
+- Peripheral control (UART TX, GPIO)
+- CSR datapath (Zicsr instructions)
+- Phase 5 trap infrastructure (mcycle counter)
+
+
+tb_top
+  └── top_soc (dut)
+        ├── top_riscv (cpu)
+        │     ├── instruction_fetch_unit (ifu)
+        │     ├── instruction_memory (imem)
+        │     ├── register_file (rfu)
+        │     ├── control_unit (cu)
+        │     ├── csr_file (csr)
+        │     ├── imm_gen (ig)
+        │     ├── alu
+        │     ├── forwarding_unit (fwu)
+        │     ├── hazard_detection (hdu)
+        │     └── pipeline_regs (if_id, id_ex, ex_mem, mem_wb)
+        ├── axi_lite_master (axi_master)
+        ├── axi_lite_interconnect (interconnect)
+        ├── axi_lite_sram (sram)
+        ├── uart_tx (uart)
+        └── gpio (gpio_inst)
+
+
+---
+
+2. Clock and Reset
+
+
+Clock:  50 MHz equivalent (period = 20 ns, toggle every 10 ns)
+Reset:  Synchronous active-high, asserted for 3 clock cycles before de-assertion
+        Released on a falling edge for clean setup time
+
+
+verilog
+initial clk = 0;
+always #10 clk = ~clk;
+
+reset = 1'b1;
+repeat(3) @(posedge clk);
+@(negedge clk);
+reset = 1'b0;
+
+
+---
+
+3. Test Program
+
+The test program is hand-assembled into [instruction.hex](../instruction.hex). It exercises progressively more complex pipeline scenarios.
+
+Program Listing
+
+| PC | Hex Encoding | Assembly | Purpose / Hazard |
+|----|-------------|---------|-----------------|
+| 0 | 13 00 50 00 | addi x1, x0, 5 | Baseline: load constant |
+| 4 | 13 01 A0 00 | addi x2, x0, 10 | Baseline |
+| 8 | B3 81 10 00 | add x3, x1, x2 | EX→EX forward: x1 and x2 both in EX/MEM |
+| 12 | 33 82 11 40 | sub x4, x2, x1 | MEM→EX forward: x2 and x1 in MEM/WB |
+| 16 | 13 02 00 00 | addi x5, x0, 0 | Load zero (base address) |
+| 20 | 23 20 32 00 | sw x3, 0(x5) | Store: mem[0] = 15 |
+| 24 | 03 23 05 00 | lw x6, 0(x5) | Load-use stall: x6 depends on prior sw |
+| 28 | B3 03 16 00 | add x7, x6, x1 | Uses loaded value (MEM→EX forward after stall) |
+| 32 | 13 04 F0 FF | addi x8, x0, -1 | Sign extension test: 12-bit -1 → 32-bit 0xFFFFFFFF |
+| 36 | B3 04 18 00 | add x9, x8, x1 | Signed arithmetic: -1 + 5 = 4 |
+| 40 | 37 05 01 00 | lui x10, 0x10 | UART base = 0x00010000 |
+| 44 | 23 20 30 00 | sw x3, 0(x10) | AXI write to UART: TX_DATA = 15 |
+| 48 | B7 05 02 00 | lui x11, 0x20 | GPIO base = 0x00020000 |
+| 52 | 23 20 16 00 | sw x1, 0(x11) | AXI write to GPIO: GPIO_OUT = 5 |
+| 56 | 03 26 46 00 | lw x12, 4(x11) | AXI read from GPIO: x12 = GPIO_IN = 0xA5 |
+| 60 | 13 0A B0 0A | addi x20, x0, 0xAB | CSR Phase 5: load scratch value 0xAB |
+| 64 | F3 1A 0A 34 | csrrw x21, mscratch, x20 | CSR atomic swap: x21 = old_mscratch (0), mscratch = 0xAB |
+| 68 | 73 2B 40 F1 | csrrs x22, mhartid, x0 | CSR read: x22 = mhartid = 0 (hardwired) |
+| 72 | B7 0B 10 00 | lui x23, 0x100 | Load trap handler base: x23 = 0x00100000 |
+| 76 | 73 90 5B 30 | csrrw x0, mtvec, x23 | CSR write: mtvec = 0x00100000 (rd=x0, no RF write) |
+| 80 | 73 2C 00 B0 | csrrs x24, mcycle, x0 | CSR read mcycle: x24 = cycle count snapshot |
+| 84 | 6F 00 00 00 | jal x0, 0 | Halt: infinite loop at PC=84 |
+
+---
+
+4. Self-Checking Methodology
+
+The testbench uses a check task that compares actual vs. expected values and prints [PASS] or [FAIL]:
+
+verilog
+task check;
+    input [31:0] actual;
+    input [31:0] expected;
+    input [8*32:1] test_name;
+    begin
+        if (actual === expected) begin
+            $display("  [PASS] %0s: got 0x%08h", test_name, actual);
+            pass_count = pass_count + 1;
+        end else begin
+            $display("  [FAIL] %0s: expected 0x%08h, got 0x%08h",
+                     test_name, expected, actual);
+            fail_count = fail_count + 1;
+        end
+    end
+endtask
+
+
+The === (case equality) operator correctly identifies X/Z states as mismatches, which would pass with ==.
+
+---
+
+5. Simulation Flow
+
+
+1. iverilog compiles all RTL + testbench → simv binary
+2. vvp simv executes:
+   a. $dumpfile("processor_sim.vcd") opens waveform output
+   b. $dumpvars(0, tb_top) captures all signals
+   c. Reset applied (3 cycles)
+   d. $readmemh("instruction.hex") loads instruction memory at t=0
+   e. 500 clock cycles simulated (10,000 ns)
+   f. Assertions evaluated:
+      - Register file values checked via hierarchical path
+      - CSR registers checked via hierarchical path
+      - Peripheral state checked via hierarchical path
+   g. Summary printed; $finish terminates simulation
+
+
+Timing Budget Rationale
+
+- 14 instructions × 5-stage pipeline depth ≈ 19 minimum cycles to complete
+- 1 load-use stall × 4 AXI cycles ≈ 5 extra cycles
+- 6 memory-mapped I/O (SW/LW) × 4 AXI cycles ≈ 24 extra cycles
+- 6 CSR instructions × 5-stage pipeline depth ≈ 30 cycles
+- Safety margin: 500 total cycles >> ~80 required
+
+---
+
+6. Assertions and Expected Results
+
+Register File Assertions (12 checks)
+
+| Register | Expected | Instruction Tested |
+|----------|---------|-------------------|
+| x1 | 0x00000005 | addi x1, x0, 5 |
+| x2 | 0x0000000A | addi x2, x0, 10 |
+| x3 | 0x0000000F | add x3, x1, x2 (EX→EX forward) |
+| x4 | 0x00000005 | sub x4, x2, x1 (MEM→EX forward) |
+| x5 | 0x00000000 | addi x5, x0, 0 |
+| x6 | 0x0000000F | lw x6, 0(x5) (load-use stall) |
+| x7 | 0x00000014 | add x7, x6, x1 (MEM→EX forward) |
+| x8 | 0xFFFFFFFF | addi x8, x0, -1 (sign extension) |
+| x9 | 0x00000004 | add x9, x8, x1 (negative arithmetic) |
+| x10 | 0x00010000 | lui x10, 0x10 (UART base address) |
+| x11 | 0x00020000 | lui x11, 0x20 (GPIO base address) |
+| x12 | 0x000000A5 | lw x12, 4(x11) (GPIO_IN read) |
+
+AXI Peripheral Assertions (2 checks)
+
+| Target | Expected | Source |
+|--------|---------|--------|
+| dut.uart.tx_shift_reg | 0x0F | SW to UART TX_DATA |
+| gpio_out (top-level) | 0x05 | SW to GPIO_OUT |
+
+CSR Assertions (5 checks)
+
+| Target | Expected | Source |
+|--------|---------|--------|
+| dut.cpu.rfu.reg_mem[21] | 0x00000000 | Old mscratch returned to rd by CSRRW |
+| dut.cpu.rfu.reg_mem[22] | 0x00000000 | mhartid hardwired to 0 |
+| dut.cpu.csr.mscratch_reg | 0x000000AB | New value written by CSRRW |
+| dut.cpu.csr.mtvec_reg | 0x00100000 | Written by second CSRRW |
+| dut.cpu.rfu.reg_mem[24] | != 0 | mcycle counter running |
+
+Total: 19 assertions — 19/19 passing.
+
+---
+
+7. Waveform Analysis
+
+The simulation generates processor_sim.vcd. To view with GTKWave:
+
+bash
+gtkwave processor_sim.vcd
+
+
+Recommended Signal Groups
+
+Control flow:
+
+tb_top.dut.cpu.ifu.pc
+tb_top.dut.cpu.IF_ID.instr_out
+tb_top.dut.cpu.combined_pc_stall
+tb_top.dut.cpu.hdu.if_id_flush
+tb_top.dut.cpu.hdu.id_ex_flush
+
+
+Data forwarding:
+
+tb_top.dut.cpu.fwu.forward_a
+tb_top.dut.cpu.fwu.forward_b
+tb_top.dut.cpu.alu_src1
+tb_top.dut.cpu.alu_src2
+tb_top.dut.cpu.alu_inst.result
+
+
+AXI transaction:
+
+tb_top.dut.axi_master.state
+tb_top.dut.axi_master.mem_stall
+tb_top.dut.cpu.mem_addr
+tb_top.dut.cpu.mem_sw
+tb_top.dut.cpu.mem_lb
+
+
+CSR path:
+
+tb_top.dut.cpu.csr.mtvec_reg
+tb_top.dut.cpu.csr.mscratch_reg
+tb_top.dut.cpu.csr.mcycle_reg
+tb_top.dut.cpu.csr_en_WB
+tb_top.dut.cpu.csr_waddr_WB
+
+
+---
+
+8. Corner Cases Exercised
+
+| Scenario | Test | Verified |
+|----------|------|----------|
+| Write to x0 (rd=x0) | csrrw x0, mtvec, x23 | RF write suppressed; CSR write occurs ✓ |
+| Sign extension of 12-bit negative | addi x8, x0, -1 | x8 = 0xFFFFFFFF ✓ |
+| Negative arithmetic | add x9, x8, x1 | -1 + 5 = 4 ✓ |
+| EX→EX forwarding | add x3, x1, x2 immediately after both sources written | x3 = 15 ✓ |
+| Load-use stall | lw x6 followed immediately by add x7, x6, x1 | x7 = 20 ✓ |
+| AXI peripheral read | lw x12, 4(x11) from GPIO_IN | x12 = 0xA5 ✓ |
+| CSR atomic RMW | csrrw x21, mscratch, x20 | x21=old(0), mscratch=new(0xAB) ✓ |
+| Hardwired-zero CSR | csrrs x22, mhartid, x0 | x22 = 0 ✓ |
+| Free-running counter | csrrs x24, mcycle, x0 | x24 > 0 ✓ |
+
+---
+
+9. Known Limitations
+
+| Limitation | Impact | Notes |
+|------------|--------|-------|
+| No branch coverage test | Branches are implemented and wired but no taken-branch test is exercised in the current program | Adding a bne/beq test would verify the 2-cycle flush |
+| XORI ALU bug | XORI instruction would produce wrong results (ALU op 6'b001111 is a left shift, not XOR-immediate) | Not exercised in simulation |
+| AUIPC not implemented | Programs using auipc (required for position-independent code) will execute as NOP | Opcode in imm_gen but not in control_unit |
+| JALR not implemented | Indirect jumps (required for function returns in compiled C) not supported | Opcode in imm_gen but not decoded |
+| Sub-word memory access | Only full 32-bit word LW/SW; LB/LH/LBU/LHU/SB/SH byte-enables not wired through AXI | wstrb always 4'b1111 |
+| Single test program | Regression coverage depends on one manually written hex program | No automated random or directed test generator |
+| Trap redirect not verified | mtvec is written and verified, but no test verifies the pipeline actually redirects execution to mtvec | Timer IRQ / ECALL execution path not end-to-end verified |
+| No formal verification | No SystemVerilog assertions (SVA) or formal property checks | Simulation-only verification |
+

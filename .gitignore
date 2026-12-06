@@ -1,0 +1,28 @@
+# Simulation outputs (Icarus Verilog)
+*.vcd
+*.vvp
+simv
+simv_axi
+simv_test
+
+# Vivado / Vitis generated files (recreate with fpga/vivado/run_all.bat)
+fpga/build/
+fpga/ip_repo/
+.Xil/
+*.jou
+*.log
+*.str
+vivado_pid*.zip
+
+# GCC build outputs
+*.elf
+*.o
+programs/**/*.bin
+programs/**/*.asm
+
+# Python
+__pycache__/
+*.pyc
+
+# Unrelated scratch file
+fork
