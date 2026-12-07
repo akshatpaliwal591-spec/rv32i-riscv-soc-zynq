@@ -25,10 +25,10 @@ module tb_axi_wrapper;
     always #5 clk = ~clk;              // 100 MHz, like pl_clk0
 
     // ---------------- AXI4-Lite master signals ----------------
-    reg  [13:0] awaddr;  reg awvalid;  wire awready;
+    reg  [15:0] awaddr;  reg awvalid;  wire awready;
     reg  [31:0] wdata;   reg [3:0] wstrb;  reg wvalid;  wire wready;
     wire [1:0]  bresp;   wire bvalid;  reg bready;
-    reg  [13:0] araddr;  reg arvalid;  wire arready;
+    reg  [15:0] araddr;  reg arvalid;  wire arready;
     wire [31:0] rdata;   wire [1:0] rresp;  wire rvalid;  reg rready;
 
     wire        uart_tx;
@@ -61,14 +61,14 @@ module tb_axi_wrapper;
     end
 
     // ---------------- register map ----------------
-    localparam [13:0] CTRL   = 14'h0000;
-    localparam [13:0] STATUS = 14'h0004;
-    localparam [13:0] PC     = 14'h0008;
-    localparam [13:0] CYCLES = 14'h000C;
-    localparam [13:0] GPIO   = 14'h0010;
-    localparam [13:0] TOHOST = 14'h0014;
-    localparam [13:0] ID     = 14'h0018;
-    localparam [13:0] IMEM   = 14'h1000;
+    localparam [15:0] CTRL   = 16'h0000;
+    localparam [15:0] STATUS = 16'h0004;
+    localparam [15:0] PC     = 16'h0008;
+    localparam [15:0] CYCLES = 16'h000C;
+    localparam [15:0] GPIO   = 16'h0010;
+    localparam [15:0] TOHOST = 16'h0014;
+    localparam [15:0] ID     = 16'h0018;
+    localparam [15:0] IMEM   = 16'h8000;   // Phase 8: 16 KB window (0x1000 = legacy 4 KB)
 
     // ---------------- check helper ----------------
     integer pass_count, fail_count;
@@ -93,7 +93,7 @@ module tb_axi_wrapper;
     integer guard;
 
     task axi_write;
-        input [13:0] a;
+        input [15:0] a;
         input [31:0] d;
         begin
             @(negedge clk);
@@ -116,7 +116,7 @@ module tb_axi_wrapper;
     endtask
 
     task axi_read;
-        input  [13:0] a;
+        input  [15:0] a;
         output [31:0] d;
         begin
             @(negedge clk);
@@ -199,9 +199,19 @@ module tb_axi_wrapper;
         axi_read(ID, v);       check(v, 32'h52563332, "ID register = 'RV32'");
         axi_read(CTRL, v);     check(v, 32'd1,        "CTRL.HOLD = 1 after reset");
         axi_read(STATUS, v);   check(v, 32'd0,        "STATUS = 0 (held, not done)");
-        axi_read(14'h0100, v); check(v, 32'hDEADBEEF, "unmapped register reads 0xDEADBEEF");
+        axi_read(16'h0100, v); check(v, 32'hDEADBEEF, "unmapped register reads 0xDEADBEEF");
         axi_write(STATUS, 32'hFFFFFFFF);
         axi_read(CTRL, v);     check(v, 32'd1,        "write to read-only reg ignored");
+
+        // ---- 1b. Phase 8: both IMEM windows (CPU held, HOLD = 1) ----
+        $display("\n--- 1b. IMEM windows ---");
+        axi_write(16'h1000 + 4*5, 32'h1111_2222);         // legacy window, word 5
+        axi_write(16'h8000 + 4*4095, 32'h3333_4444);      // new window, last word
+        axi_write(16'h8000 + 4*1024, 32'h5555_6666);      // first word beyond 4 KB
+        @(posedge clk);
+        check(dut.soc.cpu.imu.mem[5],    32'h1111_2222, "0x1000 window writes IMEM word 5");
+        check(dut.soc.cpu.imu.mem[4095], 32'h3333_4444, "0x8000 window writes IMEM word 4095");
+        check(dut.soc.cpu.imu.mem[1024], 32'h5555_6666, "0x8000 window reaches past 4 KB");
 
         // ---- 2. self-checking program, expected PASS ----
         $display("\n--- 2. selftest.hex (gpio_in = 0x5A, expect PASS) ---");

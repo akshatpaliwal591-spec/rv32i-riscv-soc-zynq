@@ -68,7 +68,7 @@ module tb_top;
         .i2c_scl_i(1'b1), .i2c_scl_oe(), .i2c_sda_i(1'b1), .i2c_sda_oe(),
         .ext_irq(1'b0),
         .imem_we(1'b0),
-        .imem_waddr(10'd0),
+        .imem_waddr(12'd0),
         .imem_wdata(32'd0),
         .dbg_pc(dbg_pc),
         .tohost(tohost),

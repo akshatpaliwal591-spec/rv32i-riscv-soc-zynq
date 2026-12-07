@@ -15,6 +15,7 @@ iverilog -gsystem-verilog -s tb_top -o simv ^
     hazard_detection.v ^
     register_file.v ^
     axi_lite_master.v ^
+    imem_bridge.v ^
     axil_regif.v ^
     axi_lite_xbar.v ^
     axi_lite_sram.v ^

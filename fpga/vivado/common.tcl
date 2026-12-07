@@ -44,6 +44,7 @@ set RTL_FILES {
     instruction_fetch_unit.v
     INSTRUCTION_MEMORY.v
     axi_lite_master.v
+    imem_bridge.v
     axil_regif.v
     axi_lite_xbar.v
     axi_lite_sram.v

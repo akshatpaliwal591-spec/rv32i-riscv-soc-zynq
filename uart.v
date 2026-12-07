@@ -88,7 +88,11 @@ module uart #(
     // ---------------- read mux ----------------
     always @(*) begin
         case (rd_addr)
-            8'h00: rd_data = {rxf_empty, 23'b0, rxf[rxf_rp[DEPTH_LOG2-1:0]]};
+            // Phase 8: empty -> exactly 0x8000_0000. The FIFO slot under
+            // the read pointer is stale (or X in simulation) when empty;
+            // returning it made a C "bltz" see X and accept a fake byte.
+            8'h00: rd_data = {rxf_empty, 23'b0,
+                              rxf_empty ? 8'h00 : rxf[rxf_rp[DEPTH_LOG2-1:0]]};
             8'h04: rd_data = {26'b0, frame_err, overrun, rxf_full, !rxf_empty, txf_full, tx_busy};
             8'h08: rd_data = {30'b0, ie};
             8'h0C: rd_data = {16'b0, baud};

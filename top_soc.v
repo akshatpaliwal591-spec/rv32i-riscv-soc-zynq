@@ -19,6 +19,7 @@
 //  0x0006_0000  SPI master               4
 //  0x0007_0000  I2C master               5
 //  0x0200_0000  CLINT                    (mip.MSIP / mip.MTIP)
+//  0x0800_0000  IMEM data port (Phase 8)  -  code + .rodata for C
 //  0x0C00_0000  PLIC                     (mip.MEIP)
 //  ext_irq pin                           6
 //  anything else: DECERR, reads 0xDEADBEEF
@@ -27,7 +28,8 @@
 module top_soc #(
     parameter UART_CLKS_PER_BIT = 868,   // 100 MHz / 115200 baud
     parameter IMEM_INIT_FILE    = "",    // "" on FPGA: program loaded over AXI
-    parameter CLINT_TICK_DIV    = 1      // mtime increments every N clocks
+    parameter CLINT_TICK_DIV    = 1,     // mtime increments every N clocks
+    parameter IMEM_AW           = 12     // Phase 8: IMEM = 2^IMEM_AW words (16 KB)
 )(
     input         clk,
     input         reset,
@@ -56,7 +58,7 @@ module top_soc #(
 
     // Phase 6: program loading + debug / completion
     input         imem_we,
-    input  [9:0]  imem_waddr,       // word address into IMEM
+    input  [IMEM_AW-1:0] imem_waddr, // word address into IMEM
     input  [31:0] imem_wdata,
     output [31:0] dbg_pc,
     output [31:0] tohost,
@@ -71,8 +73,13 @@ module top_soc #(
     wire [3:0]  mem_wstrb;
     wire        irq_msip, irq_mtip, irq_meip;
 
+    wire [IMEM_AW-1:0] imem_d_addr;
+    wire [31:0]        imem_d_rdata, imem_d_wdata;
+    wire               imem_d_we;
+
     top_riscv #(
-        .IMEM_INIT_FILE(IMEM_INIT_FILE)
+        .IMEM_INIT_FILE(IMEM_INIT_FILE),
+        .IMEM_AW(IMEM_AW)
     ) cpu (
         .clk(clk), .reset(reset),
         .mem_addr(mem_addr), .mem_wr_data(mem_wr_data),
@@ -80,6 +87,8 @@ module top_soc #(
         .mem_rd_data(mem_rd_data), .mem_stall(mem_stall),
         .irq_msip(irq_msip), .irq_mtip(irq_mtip), .irq_meip(irq_meip),
         .imem_we(imem_we), .imem_waddr(imem_waddr), .imem_wdata(imem_wdata),
+        .imem_d_addr(imem_d_addr), .imem_d_rdata(imem_d_rdata),
+        .imem_d_we(imem_d_we), .imem_d_wdata(imem_d_wdata),
         .dbg_pc(dbg_pc)
     );
 
@@ -105,10 +114,11 @@ module top_soc #(
     );
 
     // -------------------------------------------------------------------------
-    // 3. Crossbar: 10 slaves
+    // 3. Crossbar: 11 slaves
     // -------------------------------------------------------------------------
-    localparam N = 10;
+    localparam N = 11;
     localparam [N*32-1:0] BASES = {
+        32'h0800_0000,   // 10 IMEM data port (Phase 8)
         32'h0C00_0000,   // 9 PLIC
         32'h0200_0000,   // 8 CLINT
         32'h0007_0000,   // 7 I2C
@@ -121,6 +131,7 @@ module top_soc #(
         32'h0000_0000    // 0 SRAM
     };
     localparam [N*32-1:0] MASKS = {
+        32'hFFFF_0000,   // IMEM port: 64 KB window
         32'hFC00_0000,   // PLIC: 64 MB
         {9{32'hFFFF_0000}}
     };
@@ -215,6 +226,13 @@ module top_soc #(
         .src({ext_irq, irq_i2c, irq_spi, irq_timer, irq_gpio, irq_uart}),
         .meip(irq_meip),
         `AXI_SLAVE(9)
+    );
+
+    imem_bridge #(.AW(IMEM_AW)) imem_port (
+        .clk(clk), .rst(reset),
+        .imem_addr(imem_d_addr), .imem_rdata(imem_d_rdata),
+        .imem_we(imem_d_we), .imem_wdata(imem_d_wdata),
+        `AXI_SLAVE(10)
     );
 
 `undef AXI_SLAVE

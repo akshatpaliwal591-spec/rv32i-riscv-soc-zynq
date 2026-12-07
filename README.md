@@ -22,8 +22,9 @@ A 5-stage pipelined RISC-V processor (RV32I + Zicsr, machine mode). It is built 
 | **Interrupts** | CLINT: `msip`, 64-bit `mtime`/`mtimecmp`. PLIC: 6 sources, 3-bit priorities, threshold, claim/complete. Standard SiFive/RISC-V layout, as FreeRTOS and Zephyr expect. |
 | **Bus** | AXI4-Lite. `axi_lite_xbar` is a 1-master / N-slave crossbar with a base and mask per slave. A DECERR default slave reads 0xDEADBEEF. |
 | **Peripherals** | 16 KB SRAM (block RAM). UART TX+RX with 16-byte FIFOs. 8-bit GPIO with edge IRQs. 32-bit timer with prescaler and auto-reload. 4-channel PWM. SPI master (modes 0–3). I2C master (open drain, clock stretching). TOHOST mailbox. |
-| **Instruction memory** | 4 KB, loadable at run time over AXI (Zynq PS) or from a hex file |
-| **Verification** | Core testbench 21/21. AXI IP testbench 17/17. SoC testbench: 6 self-checking programs, including an interrupt stress test that is mutation-checked against the old trap bugs. |
+| **Instruction memory** | 16 KB, loadable at run time over AXI (Zynq PS), from a hex file, or by the UART bootloader. Also readable/writable on the data bus at `0x0800_0000` (Phase 8), so C constants and self-loading work. |
+| **Software** | C with GCC (`sw/`): crt0, linker script, printf, interrupt handlers in C, UART bootloader with CRC-32 |
+| **Verification** | Core testbench 21/21. AXI IP testbench 20/20. SoC testbench 12/12: 6 assembly programs (including an interrupt stress test that is mutation-checked against the old trap bugs), 3 C programs, and the same 3 loaded through the bootloader. |
 | **FPGA IP** | `riscv_soc_axi.v`: AXI4-Lite control slave (load/run/status), `done_irq`, single clock `aclk`, active-low `aresetn` |
 
 ---
@@ -41,6 +42,7 @@ A 5-stage pipelined RISC-V processor (RV32I + Zicsr, machine mode). It is built 
 | `0x0006_0000` | 64 KB | SPI master | PLIC 4 |
 | `0x0007_0000` | 64 KB | I2C master | PLIC 5 |
 | `0x0200_0000` | 64 KB | CLINT | mip.MSIP / mip.MTIP |
+| `0x0800_0000` | 64 KB window (16 KB IMEM) | IMEM data port (Phase 8): C code, constants, bootloader writes | – |
 | `0x0C00_0000` | 64 MB | PLIC | mip.MEIP |
 | (pin) | | `ext_irq` | PLIC 6 |
 | anything else | | default slave: DECERR, reads `0xDEADBEEF` | |
@@ -123,18 +125,20 @@ Proccesor/
 ├── axi_lite_sram.v            # 16 KB SRAM
 ├── uart.v  gpio.v  timer.v  pwm.v  spi_master.v  i2c_master.v  mailbox.v
 ├── clint.v  plic.v            # interrupt controllers (Phase 7)
-├── riscv_soc_axi.v            # IP-core top for the Zynq PS (Phase 6/7)
+├── imem_bridge.v              # IMEM on the data bus at 0x0800_0000 (Phase 8)
+├── riscv_soc_axi.v            # IP-core top for the Zynq PS (Phase 6/7/8)
 ├── instruction.hex            # program for tb_top (from programs/phase5_test)
 ├── compile_and_run.bat        # core regression        (tb_top, 21 checks)
-├── run_axi_wrapper_tb.bat     # IP regression          (tb_axi_wrapper, 17 checks)
-├── run_soc_tests.bat          # SoC regression         (tb_soc, 6 programs)
+├── run_axi_wrapper_tb.bat     # IP regression          (tb_axi_wrapper, 20 checks)
+├── run_soc_tests.bat          # SoC regression         (tb_soc, 12 runs: asm + C + bootloader)
 ├── testbench/                 # tb_top.sv, tb_axi_wrapper.sv, tb_soc.sv (+ I2C slave model)
 ├── programs/                  # phase5_test, selftest, phase7/*.S (+ .hex)
-├── tools/                     # rvasm.py (mini assembler), hex2header.py, ...
+├── sw/                        # C runtime (crt0, link.ld, lib), apps, build.py (Phase 8)
+├── tools/                     # rvasm.py (mini assembler), hex2header.py, uart_boot.py, ...
 ├── fpga/vivado/               # synth check, IP packaging, block design (Tcl)
 ├── fpga/vitis/                # bare-metal Cortex-A53 test app
 ├── docs/                      # guides and engineering notes
-└── phase2_changes/ … phase7_changes/   # per-phase change logs and backups
+└── phase2_changes/ … phase8_changes/   # per-phase change logs and backups
 ```
 
 ---
@@ -145,8 +149,8 @@ Prerequisites: [Icarus Verilog](http://iverilog.icarus.com/) and Python 3 on `PA
 
 ```bat
 compile_and_run.bat        :: core: phase-5 program, 21 checks
-run_axi_wrapper_tb.bat     :: IP wrapper: load over AXI, selftest, 17 checks
-run_soc_tests.bat          :: SoC: interrupts + every peripheral, 6 programs
+run_axi_wrapper_tb.bat     :: IP wrapper: load over AXI, selftest, 20 checks
+run_soc_tests.bat          :: SoC: interrupts + peripherals (asm), C programs, bootloader
 ```
 
 `run_soc_tests.bat` assembles every program in `programs/phase7/` and runs each one on `testbench/tb_soc.sv`:
@@ -160,7 +164,25 @@ run_soc_tests.bat          :: SoC: interrupts + every peripheral, 6 programs
 | `i2c_test.S` | Writes, repeated-start reads, ACK/NACK and clock stretching against an I2C slave model at 0x50 (`+i2c`) |
 | `pwm_timer_test.S` | Timer one-shot, prescaler and auto-reload. The testbench measures PWM duty 25/50/75/0 % (`+pwm`). |
 
+It then builds the C programs in `sw/apps/` (Phase 8; skipped with a warning if no RISC-V GCC is found) and runs them directly and through the UART bootloader:
+
+| Program | What it checks |
+|---------|----------------|
+| `hello` | printf over the UART (the testbench prints the line as `UART> ...`) |
+| `ctest` | .data/.bss start-up, constants read from IMEM, libgcc mul/div, jump tables, recursion, function pointers, printf formats, byte stores |
+| `irqc` | MTI, MSI, PLIC and ECALL handled by a C function marked `interrupt("machine")` |
+| `boot` + each of the above | the bootloader receives the program over the UART, checks CRC-32 and runs it |
+
 To run one program: `vvp simv_soc +prog=programs/phase7/irq_test.hex`
+
+### Writing programs in C
+
+```bat
+python sw\build.py --all
+vvp simv_soc +prog=sw/build/ctest.hex
+```
+
+See [`sw/README.md`](sw/README.md) for the memory layout, the toolchain and the bootloader.
 
 ### Writing programs without GCC
 
@@ -188,7 +210,7 @@ This runs the synthesis check, packages the IP, and builds the Zynq UltraScale+ 
 ## Roadmap
 
 See [`docs/FutureWork.md`](docs/FutureWork.md). Next steps:
-- GCC toolchain, UART bootloader, FreeRTOS port (CLINT/PLIC are now standard), Zephyr as a stretch goal
+- ~~GCC toolchain, UART bootloader~~ (done in Phase 8), FreeRTOS port (CLINT/PLIC are now standard), Zephyr as a stretch goal
 - RV32M, then RV32C, then a custom instruction with benchmarks
 - riscv-tests / riscv-arch-test compliance, cocotb, riscv-formal
 - CoreMark/MHz, Fmax and LUT/FF numbers measured on the board

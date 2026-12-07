@@ -1,30 +1,39 @@
 `timescale 1ns / 1ps
 
 // =============================================================
-// instruction_memory  –  Phase 6: FPGA-ready, loadable IMEM
+// instruction_memory  –  loadable IMEM with a data-side port
 // =============================================================
-// * Word-wide (32-bit) array -> maps to LUTRAM in Vivado.
-// * Asynchronous read: instruction available in the same cycle
-//   as the PC, so the 1-cycle IF stage is unchanged.
-// * Synchronous write port: lets the Zynq PS (through the
-//   riscv_soc_axi wrapper) load a program at run time, so a new
-//   test program no longer needs a re-synthesis.
-// * INIT_FILE: one 32-bit hex word per line ($readmemh). Use ""
-//   on hardware when the program is loaded over AXI.
+// Phase 6: word-wide LUTRAM, asynchronous fetch read (1-cycle IF),
+//          synchronous write port for program loading by the PS.
+// Phase 8: second asynchronous read port + write path for the data
+//          bus (imem_bridge at 0x0800_0000). C code reads .rodata and
+//          the .data load image from here, and a bootloader can write
+//          new code. Default size 16 KB (AW = 12).
+//
+// Only one write port: the PS loader (we/waddr) has priority over the
+// data-side write (d_we/d_addr). Byte merging for sub-word stores is
+// done by imem_bridge (read-modify-write), so the RAM itself only needs
+// full-word writes, which every FPGA LUTRAM supports.
 // =============================================================
 
 module instruction_memory #(
-    parameter AW        = 10,                 // 2^10 words = 4 KB
+    parameter AW        = 12,                 // 2^12 words = 16 KB
     parameter INIT_FILE = "instruction.hex"
 )(
     input             clk,
     input  [31:0]     pc,
     output [31:0]     instruction_code,
 
-    // Write port (program loading)
+    // Write port (program loading by the PS)
     input             we,
     input  [AW-1:0]   waddr,                  // WORD address
-    input  [31:0]     wdata
+    input  [31:0]     wdata,
+
+    // Data-side port (from imem_bridge)
+    input  [AW-1:0]   d_addr,                 // WORD address
+    output [31:0]     d_rdata,
+    input             d_we,
+    input  [31:0]     d_wdata
 );
 
     (* ram_style = "distributed" *) reg [31:0] mem [0:(1<<AW)-1];
@@ -40,9 +49,13 @@ module instruction_memory #(
     always @(posedge clk) begin
         if (we)
             mem[waddr] <= wdata;
+        else if (d_we)
+            mem[d_addr] <= d_wdata;
     end
 
-    // PC is a byte address; drop the 2 LSBs (instructions are word aligned)
+    // PC is a byte address; drop the 2 LSBs (instructions are word aligned).
+    // Upper PC bits are ignored, so IMEM is visible at 0x0 and 0x0800_0000.
     assign instruction_code = mem[pc[AW+1:2]];
+    assign d_rdata          = mem[d_addr];
 
 endmodule

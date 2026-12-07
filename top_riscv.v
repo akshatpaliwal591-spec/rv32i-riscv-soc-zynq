@@ -15,7 +15,8 @@
 // =============================================================
 
 module top_riscv #(
-    parameter IMEM_INIT_FILE = "instruction.hex"   // "" on FPGA: loaded over AXI
+    parameter IMEM_INIT_FILE = "instruction.hex",  // "" on FPGA: loaded over AXI
+    parameter IMEM_AW        = 12                  // Phase 8: 2^12 words = 16 KB
 )(
     input clk,
     input reset,
@@ -36,8 +37,14 @@ module top_riscv #(
 
     // Phase 6: instruction-memory load port + debug
     input         imem_we,
-    input  [9:0]  imem_waddr,        // word address
+    input  [IMEM_AW-1:0] imem_waddr, // word address
     input  [31:0] imem_wdata,
+
+    // Phase 8: data-side IMEM port (imem_bridge on the AXI bus)
+    input  [IMEM_AW-1:0] imem_d_addr,
+    output [31:0]        imem_d_rdata,
+    input                imem_d_we,
+    input  [31:0]        imem_d_wdata,
     output [31:0] dbg_pc             // current fetch PC
 );
     
@@ -83,7 +90,7 @@ module top_riscv #(
     );
 
     instruction_memory #(
-        .AW(10),
+        .AW(IMEM_AW),
         .INIT_FILE(IMEM_INIT_FILE)
     ) imu (
         .clk(clk),
@@ -91,7 +98,11 @@ module top_riscv #(
         .instruction_code(instruction_IF),
         .we(imem_we),
         .waddr(imem_waddr),
-        .wdata(imem_wdata)
+        .wdata(imem_wdata),
+        .d_addr(imem_d_addr),
+        .d_rdata(imem_d_rdata),
+        .d_we(imem_d_we),
+        .d_wdata(imem_d_wdata)
     );
 
     assign dbg_pc = pc_IF;

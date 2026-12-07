@@ -20,6 +20,8 @@ vivado_pid*.zip
 *.o
 programs/**/*.bin
 programs/**/*.asm
+# python sw/build.py output (elf/bin/hex/lst/map)
+sw/build/
 
 # Python
 __pycache__/

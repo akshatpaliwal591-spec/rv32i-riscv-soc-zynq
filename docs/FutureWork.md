@@ -18,6 +18,12 @@ This document outlines realistic improvements to the processor, organized by eff
 >
 > Still open from Phase 7: misaligned-access and bus-error traps, and illegal-CSR traps.
 
+> **Status update (Phase 8):** C programs run. IMEM is 16 KB and also visible on the data bus at `0x0800_0000`, so `.rodata` works (the Phase 6 item above). `sw/` has crt0, a linker script, a small libc with printf, C interrupt handlers, and a UART bootloader with CRC-32. See `phase8_changes/CHANGELOG.md`. Next:
+> - FreeRTOS port (needs a context-switch trap entry in assembly, plus `mtime`/`mtimecmp` from the CLINT).
+> - RV32M: removes the libgcc multiply/divide calls and is a prerequisite for meaningful CoreMark numbers.
+> - IMEM in block RAM (registered fetch) to grow past 16 KB.
+> - Make the UART pins external in the block design, so printf and the bootloader reach a PC.
+
 ---
 
 ## Priority 1 — Complete the Existing ISA (Near-Term)

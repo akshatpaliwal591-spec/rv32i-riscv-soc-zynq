@@ -11,7 +11,7 @@
 # Block design "system":
 #
 #   zynq_ultra_ps_e_0 (board preset)
-#     M_AXI_HPM0_FPD --> AXI SmartConnect --> riscv_soc_axi_0/S_AXI  @ 0xA000_0000, 16 KB
+#     M_AXI_HPM0_FPD --> AXI SmartConnect --> riscv_soc_axi_0/S_AXI  @ 0xA000_0000, 64 KB
 #     pl_clk0 (freq MHz) --> every aclk ;  proc_sys_reset --> aresetn
 #     pl_ps_irq0 <-- riscv_soc_axi_0/done_irq
 #   gpio_in_const (xlconstant, gpio_in value) --> riscv_soc_axi_0/gpio_in
@@ -142,7 +142,7 @@ assign_bd_address
 set seg [lindex [get_bd_addr_segs -quiet "zynq_ultra_ps_e_0/Data/SEG_${IP_NAME}_0_*"] 0]
 if {$seg ne ""} {
     if {[catch {
-        set_property range  16K        $seg
+        set_property range  64K        $seg
         set_property offset 0xA0000000 $seg
     } err]} {
         puts "WARNING: kept automatic address: $err"

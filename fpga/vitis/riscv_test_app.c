@@ -41,7 +41,8 @@
 #define RV_GPIO    (RV_BASE + 0x010U)   /* gpio_out[7:0]                       */
 #define RV_TOHOST  (RV_BASE + 0x014U)   /* value written to 0x0003_0000        */
 #define RV_ID      (RV_BASE + 0x018U)   /* 0x52563332 "RV32"                   */
-#define RV_IMEM    (RV_BASE + 0x1000U)  /* program window, 1024 words          */
+#define RV_IMEM    (RV_BASE + 0x8000U)  /* Phase 8: IMEM window, 4096 words    */
+#define RV_IMEM_WORDS 4096U             /* 16 KB (old 0x1000 window: 1024)     */
 
 #define RV_ID_VALUE      0x52563332U
 #define STATUS_RUNNING   0x1U
@@ -52,8 +53,8 @@ static int run_program(const u32 *prog, u32 n_words)
 {
     u32 i, t, r, status;
 
-    if (n_words > 1024U) {
-        xil_printf("ERROR: program has %d words, IMEM holds 1024\r\n", (int)n_words);
+    if (n_words > RV_IMEM_WORDS) {
+        xil_printf("ERROR: program has %d words, IMEM holds %d\r\n", (int)n_words, (int)RV_IMEM_WORDS);
         return -1;
     }
 

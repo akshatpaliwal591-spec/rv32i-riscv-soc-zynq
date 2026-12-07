@@ -30,6 +30,9 @@ module tb_soc;
 
     // ---------------- DUT pins ----------------
     wire        uart_tx;
+    // Phase 8: RX is the TX loopback, or the UART feeder with +uart_in=
+    reg         use_uart_in = 0, uart_rx_drv = 1;
+    wire        uart_rx = use_uart_in ? uart_rx_drv : uart_tx;
     wire [7:0]  gpio_out;
     wire [3:0]  pwm_out;
     wire        spi_sck, spi_mosi, spi_cs_n;
@@ -38,7 +41,7 @@ module tb_soc;
     wire        tohost_valid;
 
     reg         imem_we = 0;
-    reg  [9:0]  imem_waddr = 0;
+    reg  [11:0] imem_waddr = 0;
     reg  [31:0] imem_wdata = 0;
 
     // open-drain I2C bus: low if anyone pulls low
@@ -52,7 +55,7 @@ module tb_soc;
         .CLINT_TICK_DIV(1)
     ) dut (
         .clk(clk), .reset(reset),
-        .uart_tx_pin(uart_tx), .uart_rx_pin(uart_tx),
+        .uart_tx_pin(uart_tx), .uart_rx_pin(uart_rx),
         .gpio_out(gpio_out), .gpio_in(gpio_out),
         .pwm_out(pwm_out),
         .spi_sck(spi_sck), .spi_mosi(spi_mosi), .spi_miso(spi_mosi), .spi_cs_n(spi_cs_n),
@@ -102,8 +105,66 @@ module tb_soc;
         end
     end
 
+    // ---------------- Phase 8: UART console monitor ----------------
+    // Decodes the serial TX line (8N1, LSB first) and prints every
+    // character, so printf() output of C programs shows up in the log.
+    // Uses the live BAUD register, so it follows programs that change it.
+    integer uart_nchars = 0;
+    reg     uart_bol    = 1;                // at beginning of a line
+    initial begin : uart_console
+        integer k, cpb;
+        reg [7:0] ch;
+        forever begin
+            @(negedge uart_tx);             // start bit
+            cpb = dut.uart.baud;
+            repeat (cpb + cpb / 2) @(posedge clk);   // middle of bit 0
+            for (k = 0; k < 8; k = k + 1) begin
+                ch[k] = uart_tx;
+                repeat (cpb) @(posedge clk);
+            end
+            uart_nchars = uart_nchars + 1;
+            if (ch != 8'h0D && !$test$plusargs("noconsole")) begin
+                if (uart_bol) $write("  UART> ");
+                $write("%c", ch);
+                uart_bol = (ch == 8'h0A);
+            end
+            if (ch == 8'h0A) uart_nl = uart_nl + 1;
+        end
+    end
+
+    // ---------------- Phase 8: UART feeder (bootloader tests) ----------
+    //   +uart_in=<file>  one hex byte per line (tools/uart_boot.py --hex)
+    //   +uart_gap=N      extra idle clocks between bytes (default 0)
+    // Starts sending after the program printed its first line (the
+    // bootloader's banner), back to back at the live BAUD setting.
+    integer uart_nl = 0;
+    reg [8:0] uin [0:16383];
+    initial begin : uart_feeder
+        reg [8*256-1:0] uin_name;
+        integer j, b, cpb, gap;
+        if ($value$plusargs("uart_in=%s", uin_name)) begin
+            use_uart_in = 1;
+            for (j = 0; j < 16384; j = j + 1) uin[j] = 9'h100;   // end marker
+            $readmemh(uin_name, uin);
+            if (!$value$plusargs("uart_gap=%d", gap)) gap = 0;
+            wait (uart_nl > 0);
+            for (j = 0; uin[j] != 9'h100; j = j + 1) begin
+                cpb = dut.uart.baud;
+                uart_rx_drv = 0;                                   // start bit
+                repeat (cpb) @(posedge clk);
+                for (b = 0; b < 8; b = b + 1) begin
+                    uart_rx_drv = uin[j][b];
+                    repeat (cpb) @(posedge clk);
+                end
+                uart_rx_drv = 1;                                   // stop bit
+                repeat (cpb + gap) @(posedge clk);
+            end
+            $display("  [INFO] UART feeder: sent %0d bytes", j);
+        end
+    end
+
     // ---------------- program loading ----------------
-    reg [31:0] prog [0:1023];
+    reg [31:0] prog [0:4095];
     reg [8*200-1:0] fname;
     integer i, timeout, cycles, fails;
     integer hi [0:3];
@@ -123,7 +184,7 @@ module tb_soc;
         end
         if (!$value$plusargs("timeout=%d", timeout)) timeout = 400000;
 
-        for (i = 0; i < 1024; i = i + 1) prog[i] = 32'h0000_0013;   // NOP
+        for (i = 0; i < 4096; i = i + 1) prog[i] = 32'h0000_0013;   // NOP
         $readmemh(fname, prog);
 
         $display("\n========================================");
@@ -132,7 +193,7 @@ module tb_soc;
 
         // load IMEM while the CPU is in reset
         repeat (2) @(negedge clk);
-        for (i = 0; i < 1024; i = i + 1) begin
+        for (i = 0; i < 4096; i = i + 1) begin
             imem_we = 1; imem_waddr = i; imem_wdata = prog[i];
             @(negedge clk);
         end
@@ -147,6 +208,7 @@ module tb_soc;
             cycles = cycles + 1;
         end
         @(negedge clk);
+        if (!uart_bol) begin $write("\n"); uart_bol = 1; end
 
         if (!tohost_valid && cycles >= timeout) begin
             $display("  [FAIL] timeout after %0d cycles, PC = 0x%08h", cycles, dbg_pc);
@@ -200,6 +262,10 @@ module tb_soc;
             check(eeprom.mem[3] == 8'h99, "I2C slave reg 0x03 = 0x99");
             check(eeprom.mem[4] == 8'h66, "I2C slave reg 0x04 = 0x66");
         end
+
+        // debug: +dump_imem=<file> writes the final IMEM contents
+        if ($value$plusargs("dump_imem=%s", fname))
+            $writememh(fname, dut.cpu.imu.mem);
 
         if (fails == 0) $display("  RESULT: PASS");
         else            $display("  RESULT: FAIL (%0d)", fails);

@@ -17,7 +17,8 @@
 //   0x0010 GPIO_OUT RO  gpio_out[7:0]
 //   0x0014 TOHOST   RO  last value written by the RISC-V to 0x0003_0000
 //   0x0018 ID       RO  0x52563332 ("RV32")
-//   0x1000-0x1FFF IMEM WO  word i of the program at 0x1000 + 4*i
+//   0x1000-0x1FFF IMEM WO  legacy window: first 4 KB, word i at 0x1000 + 4*i
+//   0x8000-0xBFFF IMEM WO  Phase 8: full 16 KB IMEM, word i at 0x8000 + 4*i
 //
 // Rules: write IMEM only while HOLD = 1. Single clock domain
 // (aclk drives both the PS port and the CPU).
@@ -29,7 +30,7 @@
 
 module riscv_soc_axi #(
     parameter integer C_S_AXI_DATA_WIDTH = 32,
-    parameter integer C_S_AXI_ADDR_WIDTH = 14,           // 16 KB window
+    parameter integer C_S_AXI_ADDR_WIDTH = 16,           // 64 KB window (Phase 8)
     parameter integer UART_CLKS_PER_BIT  = 868           // aclk / baud
 )(
     (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF S_AXI, ASSOCIATED_RESET aresetn" *)
@@ -79,13 +80,13 @@ module riscv_soc_axi #(
     output wire                           done_irq
 );
 
-    localparam [13:0] REG_CTRL   = 14'h0000;
-    localparam [13:0] REG_STATUS = 14'h0004;
-    localparam [13:0] REG_PC     = 14'h0008;
-    localparam [13:0] REG_CYCLES = 14'h000C;
-    localparam [13:0] REG_GPIO   = 14'h0010;
-    localparam [13:0] REG_TOHOST = 14'h0014;
-    localparam [13:0] REG_ID     = 14'h0018;
+    localparam [15:0] REG_CTRL   = 16'h0000;
+    localparam [15:0] REG_STATUS = 16'h0004;
+    localparam [15:0] REG_PC     = 16'h0008;
+    localparam [15:0] REG_CYCLES = 16'h000C;
+    localparam [15:0] REG_GPIO   = 16'h0010;
+    localparam [15:0] REG_TOHOST = 16'h0014;
+    localparam [15:0] REG_ID     = 16'h0018;
     localparam [31:0] IP_ID      = 32'h5256_3332;          // "RV32"
 
     assign s_axi_bresp = 2'b00;    // OKAY
@@ -98,7 +99,7 @@ module riscv_soc_axi #(
     reg  [31:0] cycles;
     reg  [31:0] tohost_r;
     reg         imem_we;
-    reg  [9:0]  imem_waddr;
+    reg  [11:0] imem_waddr;
     reg  [31:0] imem_wdata;
 
     // The core uses a synchronous ACTIVE-HIGH reset
@@ -110,9 +111,9 @@ module riscv_soc_axi #(
 
     assign done_irq = done;
 
-    // Only the 14-bit window is decoded
-    wire [13:0] awaddr = s_axi_awaddr[13:0];
-    wire [13:0] araddr = s_axi_araddr[13:0];
+    // Only the 16-bit window is decoded
+    wire [15:0] awaddr = s_axi_awaddr[15:0];
+    wire [15:0] araddr = s_axi_araddr[15:0];
 
     // ---------------- write channel ----------------
     // AW and W are accepted together, one transaction at a time.
@@ -127,7 +128,7 @@ module riscv_soc_axi #(
             hold          <= 1'b1;
             ext_irq       <= 1'b0;
             imem_we       <= 1'b0;
-            imem_waddr    <= 10'd0;
+            imem_waddr    <= 12'd0;
             imem_wdata    <= 32'd0;
         end else begin
             imem_we <= 1'b0;
@@ -142,9 +143,13 @@ module riscv_soc_axi #(
 
             if (wr_hs) begin
                 s_axi_bvalid <= 1'b1;
-                if (awaddr[13:12] == 2'b01) begin           // 0x1000-0x1FFF : IMEM
+                if (awaddr[15:14] == 2'b10) begin           // 0x8000-0xBFFF : IMEM 16 KB
                     imem_we    <= 1'b1;
-                    imem_waddr <= awaddr[11:2];
+                    imem_waddr <= awaddr[13:2];
+                    imem_wdata <= s_axi_wdata;
+                end else if (awaddr[15:12] == 4'h1) begin   // 0x1000-0x1FFF : first 4 KB
+                    imem_we    <= 1'b1;
+                    imem_waddr <= {2'b00, awaddr[11:2]};
                     imem_wdata <= s_axi_wdata;
                 end else if (awaddr == REG_CTRL && s_axi_wstrb[0]) begin
                     hold    <= s_axi_wdata[0];
